@@ -83,18 +83,24 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import numpy as np
 from PIL import Image
 
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover - optional progress display
+    def tqdm(iterable=None, **kwargs):
+        return iterable
+
 # SETTINGS: edit here, then run the script.
 ACTION = "extract"  # extract | cache_similarity | view | serve | export_edges | selftest
 SCRIPT_DIR = Path(__file__).resolve().parent
 SRC_DIR = SCRIPT_DIR.parents[1]
 EVALUATION_FILE = SRC_DIR / "evaluation.py"
-CHECKPOINT_PATH = None  # None -> evaluation.py CHECKPOINT_PATH; or set a specific checkpoint.
+CHECKPOINT_PATH = "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261128_164448/epoch_196.pth"  # None -> evaluation.py CHECKPOINT_PATH; or set a specific checkpoint.
 DATASET_ROOTS = "/data/quantization/zaima/videosal_datasets/dhf1k/train"
 STAGES = ("stage4",)
 WINDOW_STRIDE = 64
 BATCH_SIZE = 1
 NUM_WORKERS = None
-GPU_ID = 0
+GPU_ID = 1
 USE_EVAL_AMP = True
 TOP_K = 3  # original candidate memberships, retained for provenance only
 MAX_WINDOWS = None
@@ -207,7 +213,7 @@ def get_node(con, node_id):
 
 def add_preview_images(nodes, directory):
     cache = {}
-    for node in nodes:
+    for node in tqdm(nodes, desc="Preview images", unit="patch", leave=False):
         rel = node.get("thumb_path")
         if not rel:
             continue
@@ -249,6 +255,10 @@ def load_graph_model(ev, device, checkpoint_path, manifest=None):
     includes parameter-free switches such as top_k and temporal infusion, which
     cannot be recovered from a state_dict. A replay uses its recorded config so
     later edits to train.py cannot silently change an existing graph.
+
+    When the checkpoint enables the temporal concept bank, this returns a
+    TemporalFlowCache as well; extract/cache_similarity must pass
+    cached_optical_flow into every forward (same contract as train.py).
     """
     import inspect
 
@@ -259,17 +269,24 @@ def load_graph_model(ev, device, checkpoint_path, manifest=None):
         raise TypeError("checkpoint['model_config'] must be a dictionary.")
     if recorded is not None and not isinstance(recorded, dict):
         raise TypeError("Graph manifest model_config must be a dictionary.")
+    # Evaluation-only overrides that may differ from the training ckpt.
+    graph_override_keys = (
+        "pretrained_backbone",
+        "backbone_gradient_checkpointing",
+    )
     if recorded is not None:
         config = dict(recorded)
         # A completed graph records effective evaluation config. Saved fields
-        # may only differ for the two explicit evaluation-only overrides below.
+        # may only differ for the explicit evaluation-only overrides below.
         for key, value in (saved or {}).items():
-            if key not in ("pretrained_backbone", "backbone_gradient_checkpointing"):
+            if key not in graph_override_keys:
                 if key not in config or json.dumps(value, sort_keys=True) != json.dumps(config[key], sort_keys=True):
                     raise RuntimeError(f"Checkpoint/graph model_config differs at {key!r}; use a fresh OUTPUT_DIR.")
         source = "graph_manifest"
     else:
-        config = dict(ev.train_cfg.get_model_kwargs())
+        # Match evaluation.py / train.py construction when no graph manifest config exists.
+        get_kwargs = getattr(ev, "get_model_kwargs", None)
+        config = dict(get_kwargs() if callable(get_kwargs) else ev.train_cfg.get_model_kwargs())
         if saved is not None:
             config.update(saved)
             source = "checkpoint"
@@ -277,12 +294,12 @@ def load_graph_model(ev, device, checkpoint_path, manifest=None):
             source = "train.py_legacy_fallback"
             print("Checkpoint has no model_config: using train.py. Confirm its prototype count, "
                   "MODEL_TOP_K, and temporal/decoder flags match the original run.", flush=True)
-    # Full backbone weights are restored by load_checkpoint; do not initialize
+    # Full backbone weights are restored after build; do not initialize
     # pretrained weights or enable training-only gradient checkpointing.
     config["pretrained_backbone"] = False
     config["backbone_gradient_checkpointing"] = False
-    model = ev.build_model(device, device, model_config=config)
-    ev.load_checkpoint(model, checkpoint_path, checkpoint=checkpoint)
+    model = ev.build_model(device, device, model_kwargs=config)
+    ev.train_cfg._load_model_checkpoint(model, checkpoint, checkpoint_path)
     model.eval()
     assignments = {}
     for stage in model.backbone_stages:
@@ -293,15 +310,40 @@ def load_graph_model(ev, device, checkpoint_path, manifest=None):
             "assignment_mode": str(concept.visual_assignment_mode),
             "assignment_temperature": float(concept.visual_assignment_temperature),
         }
+    temporal_on = model.temporal_concept_creation is not None
+    temporal_cache = None
+    if temporal_on:
+        cache_dir = config.get("temporal_cache_dir")
+        if not cache_dir:
+            raise RuntimeError(
+                "Checkpoint/model expects temporal concepts but temporal_cache_dir is empty."
+            )
+        temporal_cache = ev.train_cfg.TemporalFlowCache(str(cache_dir), model)
     behavior = {
-        "use_temporal_feature_infusion": bool(model.use_temporal_feature_infusion),
+        # Legacy graphs recorded use_temporal_feature_infusion; current models
+        # expose a separate temporal concept bank instead of feature infusion.
+        "use_temporal_feature_infusion": False,
+        "temporal_concepts_on": temporal_on,
         "input_format": model.input_format,
         "backbone_stages": list(model.backbone_stages),
         "assignments": assignments,
     }
     old_behavior = (manifest or {}).get("model_behavior")
-    if old_behavior is not None and old_behavior != behavior:
-        raise RuntimeError("Model assignment/temporal behavior differs from the original graph; use a fresh OUTPUT_DIR.")
+    if old_behavior is not None:
+        # Compare only stable fields so older manifests without
+        # temporal_concepts_on still replay when assignments match.
+        def _core(b):
+            return {
+                "input_format": b.get("input_format"),
+                "backbone_stages": b.get("backbone_stages"),
+                "assignments": b.get("assignments"),
+            }
+
+        if _core(old_behavior) != _core(behavior):
+            raise RuntimeError(
+                "Model assignment/temporal behavior differs from the original graph; "
+                "use a fresh OUTPUT_DIR."
+            )
     source_path = Path(inspect.getfile(type(model))).resolve()
     source_hash = sha256_file(source_path)
     old_hash = (manifest or {}).get("model_source_sha256")
@@ -310,9 +352,12 @@ def load_graph_model(ev, device, checkpoint_path, manifest=None):
     provenance = {"model_config": config, "model_config_source": source,
                   "model_behavior": behavior, "model_source": str(source_path),
                   "model_source_sha256": source_hash}
-    print(f"Model config: {source}; temporal infusion={behavior['use_temporal_feature_infusion']}; "
-          f"stage4={assignments.get('stage4')}", flush=True)
-    return model, checkpoint, provenance
+    print(
+        f"Model config: {source}; temporal_concepts_on={temporal_on}; "
+        f"stage4={assignments.get('stage4')}",
+        flush=True,
+    )
+    return model, checkpoint, provenance, temporal_cache
 
 def frame_names_for_video(dataset, root, video):
     mapping = getattr(dataset, "video_frame_names", None)
@@ -330,16 +375,24 @@ def frame_names_for_video(dataset, root, video):
                        "_list_frame_names(images_dir, maps_dir). Cannot safely infer frame IDs.")
 
 def unpack_batch(batch):
-    # Current train.py has six entries; the earlier loader has five.
-    if isinstance(batch, (list, tuple)) and len(batch) == 7:
-        batch = batch[:6]  # Metadata-enabled collate: metadata follows valid_mask.
-    if not isinstance(batch, (list, tuple)) or len(batch) not in (5, 6):
-        raise RuntimeError("Expected collate output (video_names,rgb,sal,[fix,]n_frames,valid_mask). "
-                           f"Received {type(batch).__name__} with length "
-                           f"{len(batch) if hasattr(batch, '__len__') else '?'}.")
-    names, rgb, sal = batch[:3]
-    n_frames, valid = batch[-2:]
-    return list(names), rgb, sal, n_frames, valid
+    """Support legacy batches and metadata-enabled 7-field collate (train.py)."""
+    if not isinstance(batch, (list, tuple)):
+        raise RuntimeError(
+            f"Expected collate tuple/list; received {type(batch).__name__}."
+        )
+    if len(batch) == 7:
+        names, rgb, sal, _fix, n_frames, valid, metadata = batch
+        return list(names), rgb, sal, n_frames, valid, metadata
+    if len(batch) == 6:
+        names, rgb, sal, _fix, n_frames, valid = batch
+        return list(names), rgb, sal, n_frames, valid, None
+    if len(batch) == 5:
+        names, rgb, sal, n_frames, valid = batch
+        return list(names), rgb, sal, n_frames, valid, None
+    raise RuntimeError(
+        "Expected collate output (video_names,rgb,sal,[fix,]n_frames,valid_mask[,metadata]). "
+        f"Received length {len(batch)}."
+    )
 
 def extract_stage(stage_out, batch_size, stage):
     import torch
@@ -405,7 +458,6 @@ def extract_graph():
     import torch
     import torch.nn.functional as F
     from torch.utils.data import DataLoader, Subset
-    from tqdm import tqdm
 
     if "stage4" not in STAGES:
         raise ValueError("The prototype graph requires stage4 in STAGES.")
@@ -429,7 +481,9 @@ def extract_graph():
         device = torch.device("cpu")
     ckpt = str(CHECKPOINT_PATH or ev.CHECKPOINT_PATH)
     print(f"Building evaluation architecture on {device}; checkpoint={ckpt}", flush=True)
-    model, checkpoint, model_provenance = load_graph_model(ev, device, ckpt)
+    model, checkpoint, model_provenance, temporal_cache = load_graph_model(
+        ev, device, ckpt
+    )
     amp_enabled_fn = getattr(ev.train_cfg, "_amp_enabled", None)
     amp_dtype_fn = getattr(ev.train_cfg, "_amp_dtype", None)
     amp_enabled = bool(USE_EVAL_AMP and callable(amp_enabled_fn) and amp_enabled_fn(device))
@@ -489,16 +543,21 @@ def extract_graph():
     active_counts = Counter()
     started = time.monotonic()
     try:
-        for label, root in roots.items():
+        for label, root in tqdm(list(roots.items()), desc="Datasets", unit="split"):
             if MAX_WINDOWS is not None and processed >= MAX_WINDOWS:
                 break
-            dataset = ev.DatasetLoader(str(root), window_len=window_len, stride=WINDOW_STRIDE)
+            dataset = ev.DatasetLoader(
+                str(root),
+                window_len=window_len,
+                stride=WINDOW_STRIDE,
+                return_sample_metadata=temporal_cache is not None,
+            )
             windows = getattr(dataset, "windows", None)
             if windows is None:
                 raise RuntimeError("DatasetLoader must expose .windows=[(video_name,start_index),...].")
             frame_names = {}
             selected_indices = []
-            for di, entry in enumerate(windows):
+            for di, entry in enumerate(tqdm(windows, desc=f"{label} window index", unit="win", leave=False)):
                 if not isinstance(entry, (tuple, list)) or len(entry) != 2:
                     raise RuntimeError("Unsupported dataset.windows entry; expected (video_name,start_index).")
                 video, start = str(entry[0]), int(entry[1])
@@ -524,7 +583,7 @@ def extract_graph():
             progress = tqdm(loader, total=math.ceil(len(selected_indices)/BATCH_SIZE), desc=f"{label} batches",
                             unit="window", leave=True)
             for batch in progress:
-                names, rgb, sal, n_frames, valid = unpack_batch(batch)
+                names, rgb, sal, n_frames, valid, sample_metadata = unpack_batch(batch)
                 b = len(names)
                 indices = selected_indices[offset:offset+b]
                 offset += b
@@ -533,11 +592,23 @@ def extract_graph():
                     raise RuntimeError("Loader returned a short/padded sample despite full-window filtering.")
                 if tuple(valid.shape) != (b, window_len) or not bool(valid.all()):
                     raise RuntimeError("Unexpected temporal validity mask; refusing padded target frames.")
+                cached_optical_flow = ev.train_cfg._cached_temporal_view(
+                    temporal_cache,
+                    sample_metadata,
+                    rgb,
+                    n_frames,
+                    split=str(label),
+                )
                 capture.reset()
                 with torch.inference_mode(), torch.autocast(device.type, dtype=amp_dtype,
                                                            enabled=amp_enabled):
-                    result = model(rgb.to(device, non_blocking=True), return_details=True,
-                                   return_concept_losses=False, return_decoder_diagnostics=False)
+                    result = model(
+                        rgb.to(device, non_blocking=True),
+                        return_details=True,
+                        return_concept_losses=False,
+                        return_decoder_diagnostics=False,
+                        cached_optical_flow=cached_optical_flow,
+                    )
                 if not isinstance(result, dict) or "concept_out" not in result:
                     raise RuntimeError("Model must return details['concept_out'][stage].")
                 pred = result["saliency_map"].detach().float().cpu()
@@ -1054,7 +1125,12 @@ def rebuild_rank_cache(con, capacity):
     old_ids = old_scores = None
     count = 0
     positive_counts = np.zeros(m, dtype=np.int64)
-    for frame in con.execute("SELECT * FROM prototype_activation_frames WHERE stage='stage4' ORDER BY frame_id"):
+    frames = list(
+        con.execute(
+            "SELECT * FROM prototype_activation_frames WHERE stage='stage4' ORDER BY frame_id"
+        )
+    )
+    for frame in tqdm(frames, desc="Rank merge", unit="frame"):
         ids = np.frombuffer(zlib.decompress(frame["node_ids"]), dtype='<i8')
         a = np.frombuffer(zlib.decompress(frame["activations"]), dtype='<f4').reshape(frame["patch_count"], m)
         if len(ids) != len(a) or not np.isfinite(a).all():
@@ -1065,9 +1141,16 @@ def rebuild_rank_cache(con, capacity):
     if old_ids is None:
         raise RuntimeError("No cached patches to rank.")
     con.execute("DELETE FROM prototype_patches WHERE stage='stage4'")
-    con.executemany("INSERT INTO prototype_patches VALUES (?,?,?,?,?)",
-        (("stage4", p, r+1, int(old_ids[r, p]), float(old_scores[r, p]))
-         for p in range(m) for r in range(len(old_ids)) if float(old_scores[r, p]) > cutoff))
+    rows = (
+        ("stage4", p, r + 1, int(old_ids[r, p]), float(old_scores[r, p]))
+        for p in range(m)
+        for r in range(len(old_ids))
+        if float(old_scores[r, p]) > cutoff
+    )
+    con.executemany(
+        "INSERT INTO prototype_patches VALUES (?,?,?,?,?)",
+        tqdm(list(rows), desc="Write ranks", unit="edge", leave=False),
+    )
     metadata = {"version": RANKING_VERSION, "min_activation": cutoff,
                 "positive_patch_counts": positive_counts.tolist(),
                 "eligible_match_count": int(np.minimum(positive_counts, capacity).sum()),
@@ -1237,7 +1320,6 @@ def cache_similarity(directory):
     """Resume the all-prototype cache upgrade; one inference per missing frame."""
     import torch
     from torch.utils.data import DataLoader, Subset
-    from tqdm import tqdm
     directory = Path(directory).resolve()
     manifest = require_complete(directory)
     if int(manifest.get("top_k", TOP_K)) != TOP_K or int(manifest.get("seed", SEED)) != SEED:
@@ -1266,7 +1348,9 @@ def cache_similarity(directory):
             ckpt = str(manifest.get("checkpoint") or CHECKPOINT_PATH or ev.CHECKPOINT_PATH)
             if sha256_file(ckpt) != manifest.get("checkpoint_sha256"):
                 raise ValueError("Checkpoint differs from original graph; refusing mixed caches.")
-            model, checkpoint, model_provenance = load_graph_model(ev, device, ckpt, manifest=manifest)
+            model, checkpoint, model_provenance, temporal_cache = load_graph_model(
+                ev, device, ckpt, manifest=manifest
+            )
             enabled, dtype_fn = getattr(ev.train_cfg,"_amp_enabled",None), getattr(ev.train_cfg,"_amp_dtype",None)
             amp = bool(USE_EVAL_AMP and callable(enabled) and enabled(device))
             dtype = dtype_fn(device) if amp and callable(dtype_fn) else torch.float16
@@ -1295,11 +1379,17 @@ def cache_similarity(directory):
                 **model_provenance,
             )
             dump_json(directory/"manifest.json", manifest)
-            for label in dict.fromkeys(r["dataset"] for r in pending):
+            labels = list(dict.fromkeys(r["dataset"] for r in pending))
+            for label in tqdm(labels, desc="Cache similarity splits", unit="split"):
                 frames = [dict(r) for r in pending if r["dataset"] == label]
                 root = manifest["dataset_roots"][label]
-                dataset = ev.DatasetLoader(str(root),window_len=window_len,stride=stride)
-                for f in frames:
+                dataset = ev.DatasetLoader(
+                    str(root),
+                    window_len=window_len,
+                    stride=stride,
+                    return_sample_metadata=temporal_cache is not None,
+                )
+                for f in tqdm(frames, desc=f"{label} frame check", unit="frame", leave=False):
                     di = f["dataset_index"]
                     if di >= len(dataset.windows) or tuple(map(str,dataset.windows[di])) != (str(f["video"]),str(f["window_start"])):
                         raise RuntimeError("Dataset windows changed since graph extraction.")
@@ -1309,16 +1399,28 @@ def cache_similarity(directory):
                 loader = DataLoader(Subset(dataset,[f["dataset_index"] for f in frames]),batch_size=1,shuffle=False,
                     num_workers=workers,collate_fn=ev.video_saliency_collate_fn,pin_memory=device.type=="cuda")
                 for f, batch in tqdm(zip(frames,loader),total=len(frames),desc=f"All-prototype cache {label}"):
-                    names,rgb,_,lengths,valid = unpack_batch(batch)
+                    names,rgb,_,lengths,valid,sample_metadata = unpack_batch(batch)
                     if any(int(n)!=window_len for n in lengths) or tuple(valid.shape)!=(1,window_len) or not bool(valid.all()):
                         raise RuntimeError("Unexpected short/padded backfill window.")
                     last = last_rgb_frame(rgb)
                     if str(names[0]) != f["video"] or tuple(last.shape[-2:]) != (f["input_h"],f["input_w"]):
                         raise RuntimeError("Backfill frame identity/coordinates changed.")
+                    cached_optical_flow = ev.train_cfg._cached_temporal_view(
+                        temporal_cache,
+                        sample_metadata,
+                        rgb,
+                        lengths,
+                        split=str(label),
+                    )
                     capture.reset()
                     with torch.inference_mode(), torch.autocast(device.type,dtype=dtype,enabled=amp):
-                        result = model(rgb.to(device,non_blocking=True),return_details=True,
-                                       return_concept_losses=False,return_decoder_diagnostics=False)
+                        result = model(
+                            rgb.to(device,non_blocking=True),
+                            return_details=True,
+                            return_concept_losses=False,
+                            return_decoder_diagnostics=False,
+                            cached_optical_flow=cached_optical_flow,
+                        )
                     info = extract_stage(result["concept_out"]["stage4"],1,"stage4")
                     rows = con.execute("SELECT id FROM nodes WHERE frame_id=? AND stage='stage4' ORDER BY row,col",(f["id"],)).fetchall()
                     stored = [get_node(con,r[0]) for r in rows]
@@ -1369,7 +1471,8 @@ def cache_similarity(directory):
 def load_descriptors(con, ids):
     descriptors = {}
     ids = list(ids)
-    for offset in range(0,len(ids),500):
+    offsets = list(range(0, len(ids), 500))
+    for offset in tqdm(offsets, desc="Load descriptors", unit="chunk", leave=False):
         group = ids[offset:offset+500]
         marks = ','.join('?' for _ in group)
         for r in con.execute(f"SELECT * FROM visual_descriptors WHERE node_id IN ({marks})",group):
@@ -1424,7 +1527,8 @@ def build_graph(con, directory, n=None):
     node_ids = sorted({int(r["node_id"]) for r in matches})
     # Fetch nodes in chunks, not one connection/query per patch.
     patches = {}
-    for offset in range(0,len(node_ids),500):
+    chunk_offsets = list(range(0, len(node_ids), 500))
+    for offset in tqdm(chunk_offsets, desc="Load patch nodes", unit="chunk", leave=False):
         group = node_ids[offset:offset+500]
         marks = ','.join('?' for _ in group)
         rows = con.execute(f"""SELECT n.*,f.dataset,f.video,f.target_name,f.target_index,f.window_start,
@@ -1440,7 +1544,7 @@ def build_graph(con, directory, n=None):
     for r in matches:
         ranked[int(r["prototype_id"])].append(r)
     prototypes,signatures,edges = [],{},[]
-    for p in range(m):
+    for p in tqdm(range(m), desc="Prototype summaries", unit="proto"):
         pid = f"prototype:stage4:{p}"
         linked = [patches[int(r["node_id"])] for r in ranked[p]]
         signature,stats = summarize_prototype(linked,descriptors)
@@ -1455,10 +1559,14 @@ def build_graph(con, directory, n=None):
                           "prototype_id":p,"rank":int(r["rank"]),"activation":float(r["activation"]),
                           "forward_valid":p in patch["active_ids"],
                           **visual_metrics(signature,descriptors.get(patch["id"]))})
+    pair_count = m * (m - 1) // 2
+    pair_progress = tqdm(total=pair_count, desc="Prototype–prototype edges", unit="edge")
     for p in range(m):
         for q in range(p+1,m):
             edges.append({"source":f"prototype:stage4:{p}","target":f"prototype:stage4:{q}",
                           "edge_type":"prototype_prototype",**visual_metrics(signatures[p],signatures[q])})
+            pair_progress.update(1)
+    pair_progress.close()
     patch_nodes = [patches[nid] for nid in node_ids]
     add_preview_images(patch_nodes,directory)
     image_pool = {}

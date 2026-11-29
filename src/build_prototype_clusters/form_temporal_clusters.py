@@ -50,6 +50,7 @@ After clustering, --viewer-examples 12 (default) prepares the medoid plus the
 or calculated ONLY for their frame pairs, with recorded full-frame camera fits;
 histograms are recalculated only for selected patches and checked against cached
 descriptors. Shared pairs are saved once under the bank's viewer_flow/ directory.
+That path is recorded relative to the bank so renaming/moving the bank is safe.
 viewer_examples/ contains small per-cluster summaries, and the viewer_examples
 SQL table records the exact gallery. Use the updated view_temporal_clusters.py.
 --viewer-examples 0 skips this phase. --prepare-viewer-only retries it on an
@@ -1842,7 +1843,7 @@ def prepare_viewer_examples(args, directory, con, data, manifest):
         cluster["viewer_example_count"] = len(patches)
     manifest.update(viewer_examples_only=True, viewer_examples_per_cluster=args.viewer_examples,
         viewer_example_selection="medoid first, then nearest distinct patches by distance/node_id; undersized clusters keep all",
-        flow_cache_directory=str(archive.directory), flow_cache_namespace=archive.namespace,
+        flow_cache_directory=archive.directory.relative_to(directory).as_posix(), flow_cache_namespace=archive.namespace,
         viewer_cache=dict(status="complete", selected_patches=len(selections), selected_frames=len(grouped),
                           **archive.stats), viewer_camera_seed=args.window_source.camera_seed)
 

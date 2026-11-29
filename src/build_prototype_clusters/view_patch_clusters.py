@@ -8,10 +8,11 @@ Dependency: python -m pip install pillow
 
 Open http://127.0.0.1:8767 and enter a prototype/cluster ID in the text field.
 IDs are the NEW fixed reference IDs, not the original trained model's IDs.
-The gallery is paginated over ALL members; it is not a top-N activation gallery.
-Click a patch for its full frame and grid box. The default ordering is proximity
-to the fixed medoid; source-node order is also available. The statistics report
-mean distance/similarity to the reference medoid, NOT pairwise cluster coherence.
+By default the gallery shows ONE patch per video (nearest to the medoid under
+the selected order). Switch to "All patches" to browse every member. Pagination
+applies to that filtered set. Click a patch for its full frame and grid box.
+The statistics report mean distance/similarity to the reference medoid over ALL
+assigned members, NOT pairwise cluster coherence.
 
 Images are read on demand from original dataset paths stored in the cluster DB,
 falling back to source graph thumbnails. Keep those source images accessible;
@@ -86,39 +87,109 @@ class ClusterStore:
         if not 0 <= prototype < self.manifest['num_prototypes']:
             raise ValueError(f'Prototype must be between 0 and {self.manifest["num_prototypes"] - 1}.')
 
-    def cluster(self, prototype, offset=0, limit=80, order='distance'):
+    def cluster(self, prototype, offset=0, limit=80, order='distance', members='video'):
         self.validate_prototype(prototype)
         if offset < 0 or not 1 <= limit <= 200:
             raise ValueError('offset must be >= 0 and limit must be in 1..200.')
         if order not in ('distance', 'node'):
             raise ValueError('order must be distance or node.')
+        if members not in ('video', 'all'):
+            raise ValueError('members must be video (one patch per video) or all.')
         with closing(readonly(self.db_path)) as con:
             summary_row = con.execute('SELECT * FROM prototypes WHERE id=?', (prototype,)).fetchone()
             if summary_row is None:
                 raise ValueError('Prototype data is missing from the cluster database.')
             summary = dict(summary_row)
-            sort = ('CASE WHEN p.node_id=? THEN 0 ELSE 1 END,p.distance,p.node_id'
-                    if order == 'distance' else 'p.node_id')
-            params = [prototype]
-            if order == 'distance':
-                params.append(summary['medoid_node_id'])
-            params.extend([limit, offset])
-            rows = con.execute(f'''SELECT p.*,f.dataset,f.video,f.dataset_index,f.window_start,
-                     f.target_index,f.target_name,f.input_h,f.input_w
-                     FROM patches p JOIN frames f ON f.id=p.frame_id
-                     WHERE p.prototype_id=? ORDER BY {sort} LIMIT ? OFFSET ?''', params).fetchall()
+            # Prefer the medoid, then nearest distance / node id within each group.
+            rank = (
+                'CASE WHEN p.node_id=? THEN 0 ELSE 1 END, p.distance, p.node_id'
+                if order == 'distance'
+                else 'p.node_id'
+            )
+            if members == 'video':
+                # One representative patch per (dataset, video), then page that set.
+                outer_order = (
+                    'CASE WHEN node_id=? THEN 0 ELSE 1 END, distance, node_id'
+                    if order == 'distance'
+                    else 'node_id'
+                )
+                total = con.execute(
+                    '''SELECT COUNT(*) FROM (
+                         SELECT 1 FROM patches p JOIN frames f ON f.id=p.frame_id
+                         WHERE p.prototype_id=?
+                         GROUP BY f.dataset, f.video
+                       )''',
+                    (prototype,),
+                ).fetchone()[0]
+                # Placeholder order must match appearance in the SQL text:
+                # OVER CASE (?), WHERE prototype_id (?), outer ORDER CASE (?), LIMIT, OFFSET.
+                params = []
+                if order == 'distance':
+                    params.append(summary['medoid_node_id'])
+                params.append(prototype)
+                if order == 'distance':
+                    params.append(summary['medoid_node_id'])
+                params.extend([limit, offset])
+                rows = con.execute(
+                    f'''SELECT * FROM (
+                          SELECT p.*, f.dataset, f.video, f.dataset_index, f.window_start,
+                                 f.target_index, f.target_name, f.input_h, f.input_w,
+                                 ROW_NUMBER() OVER (
+                                   PARTITION BY f.dataset, f.video ORDER BY {rank}
+                                 ) AS video_rank
+                          FROM patches p JOIN frames f ON f.id=p.frame_id
+                          WHERE p.prototype_id=?
+                        )
+                        WHERE video_rank = 1
+                        ORDER BY {outer_order}
+                        LIMIT ? OFFSET ?''',
+                    params,
+                ).fetchall()
+            else:
+                # Placeholder order follows SQL text: WHERE prototype_id (?),
+                # then ORDER BY CASE (?), then LIMIT / OFFSET.
+                params = [prototype]
+                if order == 'distance':
+                    params.append(summary['medoid_node_id'])
+                params.extend([limit, offset])
+                rows = con.execute(
+                    f'''SELECT p.*,f.dataset,f.video,f.dataset_index,f.window_start,
+                         f.target_index,f.target_name,f.input_h,f.input_w
+                         FROM patches p JOIN frames f ON f.id=p.frame_id
+                         WHERE p.prototype_id=? ORDER BY {rank} LIMIT ? OFFSET ?''',
+                    params,
+                ).fetchall()
+                total = summary['patch_count']
             mean = con.execute('''SELECT AVG(feature_cosine) AS feature_cosine,AVG(rgb_mae) AS rgb_mae,
                      AVG(structure_cosine) AS structure_cosine FROM patches WHERE prototype_id=?''', (prototype,)).fetchone()
             summary.update(dict(mean))
             summary['mean_visual_similarity_to_medoid'] = mean['feature_cosine'] + (1 - mean['rgb_mae']) + mean['structure_cosine']
+            summary['gallery_video_count'] = int(
+                con.execute(
+                    '''SELECT COUNT(*) FROM (
+                         SELECT DISTINCT f.dataset, f.video
+                         FROM patches p JOIN frames f ON f.id=p.frame_id
+                         WHERE p.prototype_id=?
+                       )''',
+                    (prototype,),
+                ).fetchone()[0]
+            )
         patches = []
         for row in rows:
-            patch = dict(row)
+            patch = {k: row[k] for k in row.keys() if k != 'video_rank'}
             patch['is_medoid'] = patch['node_id'] == summary['medoid_node_id']
             patch['visual_similarity_to_medoid'] = patch['feature_cosine'] + (1 - patch['rgb_mae']) + patch['structure_cosine']
             patches.append(patch)
-        return {'prototype_id': prototype, 'offset': offset, 'limit': limit, 'order': order,
-                'total': summary['patch_count'], 'summary': summary, 'patches': patches}
+        return {
+            'prototype_id': prototype,
+            'offset': offset,
+            'limit': limit,
+            'order': order,
+            'members': members,
+            'total': int(total),
+            'summary': summary,
+            'patches': patches,
+        }
 
     def patch(self, node_id):
         with closing(readonly(self.db_path)) as con:
@@ -204,6 +275,7 @@ dialog{width:min(950px,94vw);border:1px solid #ccd6e3;border-radius:12px;padding
 </style></head><body>
 <header><h1>Fixed patch clusters</h1><p class="muted">Browse the appearance-based reference group for a prototype. These cluster IDs define a new vocabulary for training; they do not use the previous model’s prototype activations.</p>
 <form id="controls" class="controls"><label>Prototype / cluster ID<input id="prototype" type="text" inputmode="numeric" pattern="[0-9]+" required value="__PROTOTYPE__" aria-label="Prototype ID"></label>
+<label>Members<select id="members"><option value="video" selected>One per video</option><option value="all">All patches</option></select></label>
 <label>Order<select id="order"><option value="distance">Nearest reference first</option><option value="node">Source node ID</option></select></label>
 <label>Patches per page<select id="limit"><option>40</option><option selected>80</option><option>160</option></select></label>
 <button class="primary" type="submit">Load patches</button><span id="coverage" class="muted"></span></form></header>
@@ -215,9 +287,9 @@ const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,
 const score=x=>x==null?'unavailable':Number(x).toFixed(4),count=x=>Number(x).toLocaleString();
 let offset=0,result=null,manifest=null,requestId=0;
 async function json(url){const response=await fetch(url);const body=await response.json();if(!response.ok)throw Error(body.error||'Request failed');return body;}
-function setSummary(s){$('summary').innerHTML=`<h2>Prototype ${s.id}</h2><p class="muted">Fixed reference medoid</p><img class="reference" src="/image?node=${s.medoid_node_id}" alt="Reference patch for prototype ${s.id}"><p class="muted">Source node ${s.medoid_node_id}</p><dl><dt>Assigned patches</dt><dd>${count(s.patch_count)}</dd><dt>Distinct videos</dt><dd>${count(s.video_count)}</dd><dt>Mean distance to reference</dt><dd>${score(s.mean_distance)}</dd><dt>Mean visual similarity to reference</dt><dd>${score(s.mean_visual_similarity_to_medoid)}</dd><dt>Mean saliency percentile ± standard deviation</dt><dd>${s.mean_saliency_percentile==null?'unavailable':(100*s.mean_saliency_percentile).toFixed(1)+'% ± '+(100*s.std_saliency_percentile).toFixed(1)+' pp'}</dd></dl><div class="footer">Saliency is the source graph’s within-frame predicted rank; it was not used for clustering. Standard deviation is across cluster members (population).<br><br>Distance uses feature cosine, RGB MAE and centered RGB structure cosine. Similarity to the medoid is not pairwise cluster coherence.</div>`;}
+function setSummary(s){$('summary').innerHTML=`<h2>Prototype ${s.id}</h2><p class="muted">Fixed reference medoid</p><img class="reference" src="/image?node=${s.medoid_node_id}" alt="Reference patch for prototype ${s.id}"><p class="muted">Source node ${s.medoid_node_id}</p><dl><dt>Assigned patches</dt><dd>${count(s.patch_count)}</dd><dt>Distinct videos</dt><dd>${count(s.video_count)}</dd><dt>Mean distance to reference</dt><dd>${score(s.mean_distance)}</dd><dt>Mean visual similarity to reference</dt><dd>${score(s.mean_visual_similarity_to_medoid)}</dd><dt>Mean saliency percentile ± standard deviation</dt><dd>${s.mean_saliency_percentile==null?'unavailable':(100*s.mean_saliency_percentile).toFixed(1)+'% ± '+(100*s.std_saliency_percentile).toFixed(1)+' pp'}</dd></dl><div class="footer">Gallery default: one patch per video (nearest to the reference under the selected order). Stats above still summarize every assigned patch.<br><br>Saliency is the source graph’s within-frame predicted rank; it was not used for clustering. Standard deviation is across cluster members (population).<br><br>Distance uses feature cosine, RGB MAE and centered RGB structure cosine. Similarity to the medoid is not pairwise cluster coherence.</div>`;}
 function showPatch(p){$('detailTitle').textContent=`Patch ${p.node_id} · prototype ${p.prototype_id}`;$('frame').src='/image?node='+p.node_id+'&full=1';const b=$('box');b.style.left=100*p.col/p.grid_w+'%';b.style.top=100*p.row/p.grid_h+'%';b.style.width=100/p.grid_w+'%';b.style.height=100/p.grid_h+'%';$('detailInfo').textContent=`${p.dataset} / ${p.video} / ${p.target_name} · stage4 cell ${p.row},${p.col} · distance ${score(p.distance)} · feature cosine ${score(p.feature_cosine)} · RGB MAE ${score(p.rgb_mae)} · structure cosine ${score(p.structure_cosine)}`;$('detail').showModal();}
-async function load(){const request=++requestId;try{const text=$('prototype').value.trim();if(!/^\d+$/.test(text))throw Error('Enter a nonnegative integer prototype ID.');const id=Number(text);if(!Number.isSafeInteger(id)||id>=manifest.num_prototypes)throw Error(`Prototype must be between 0 and ${manifest.num_prototypes-1}.`);$('status').className='';$('status').textContent='Loading reference patches…';const q=new URLSearchParams({prototype:id,offset,limit:$('limit').value,order:$('order').value});const d=await json('/api/cluster?'+q);if(request!==requestId)return;result=d;$('status').textContent=`Prototype ${id} · ${count(d.total)} patches · showing ${d.patches.length?count(d.offset+1):'0'}–${count(d.offset+d.patches.length)}`;$('page').textContent=`Page ${Math.floor(d.offset/d.limit)+1} of ${Math.max(1,Math.ceil(d.total/d.limit))}`;$('previous').disabled=d.offset===0;$('next').disabled=d.offset+d.patches.length>=d.total;
+async function load(){const request=++requestId;try{const text=$('prototype').value.trim();if(!/^\d+$/.test(text))throw Error('Enter a nonnegative integer prototype ID.');const id=Number(text);if(!Number.isSafeInteger(id)||id>=manifest.num_prototypes)throw Error(`Prototype must be between 0 and ${manifest.num_prototypes-1}.`);$('status').className='';$('status').textContent='Loading reference patches…';const q=new URLSearchParams({prototype:id,offset,limit:$('limit').value,order:$('order').value,members:$('members').value});const d=await json('/api/cluster?'+q);if(request!==requestId)return;result=d;const unit=d.members==='video'?'videos (1 patch each)':'patches';$('status').textContent=`Prototype ${id} · ${count(d.total)} ${unit} · showing ${d.patches.length?count(d.offset+1):'0'}–${count(d.offset+d.patches.length)}`;$('page').textContent=`Page ${Math.floor(d.offset/d.limit)+1} of ${Math.max(1,Math.ceil(d.total/d.limit))}`;$('previous').disabled=d.offset===0;$('next').disabled=d.offset+d.patches.length>=d.total;
 $('grid').innerHTML=d.patches.map((p,i)=>`<article class="card${p.is_medoid?' medoid':''}"><button type="button" data-index="${i}" aria-label="Open source frame for patch ${p.node_id}"><img class="crop" loading="lazy" src="/image?node=${p.node_id}" alt="Patch ${p.node_id}"><div class="caption"><strong>Patch ${p.node_id}</strong><span class="line" title="${esc(p.dataset+' / '+p.video+' / '+p.target_name)}">${esc(p.video)} / ${esc(p.target_name)}</span><span class="line">Cell ${p.row},${p.col} · ${p.grid_h}×${p.grid_w}</span><span class="line">Distance ${score(p.distance)}</span><span class="line">Saliency ${p.pred_percentile==null?'unavailable':(100*p.pred_percentile).toFixed(1)+'%'}</span>${p.is_medoid?'<span class="tag">REFERENCE MEDOID</span>':''}</div></button></article>`).join('');$('grid').querySelectorAll('[data-index]').forEach(button=>button.onclick=()=>showPatch(d.patches[Number(button.dataset.index)]));$('empty').hidden=d.patches.length>0;setSummary(d.summary);
 }catch(error){if(request===requestId){$('status').className='error';$('status').textContent=error.message;}}}
 $('controls').onsubmit=e=>{e.preventDefault();offset=0;load();};$('previous').onclick=()=>{offset=Math.max(0,result.offset-result.limit);load();};$('next').onclick=()=>{offset=result.offset+result.limit;load();};$('close').onclick=()=>$('detail').close();
@@ -251,8 +323,13 @@ def make_server(store, port=8767, prototype=0, columns=8):
                 if url.path == '/api/manifest':
                     payload = {k: store.manifest[k] for k in ('format_version', 'num_prototypes', 'num_patches', 'num_videos', 'weights', 'rgb_descriptor_size')}
                 elif url.path == '/api/cluster':
-                    payload = store.cluster(int(q.get('prototype', ['0'])[0]), int(q.get('offset', ['0'])[0]),
-                                            int(q.get('limit', ['80'])[0]), q.get('order', ['distance'])[0])
+                    payload = store.cluster(
+                        int(q.get('prototype', ['0'])[0]),
+                        int(q.get('offset', ['0'])[0]),
+                        int(q.get('limit', ['80'])[0]),
+                        q.get('order', ['distance'])[0],
+                        q.get('members', ['video'])[0],
+                    )
                 elif url.path == '/image':
                     content, found = store.image(int(q.get('node', ['-1'])[0]), q.get('full', ['0'])[0] == '1')
                     self.reply(200, content, 'image/jpeg', [('X-Source-Image-Available', '1' if found else '0')])

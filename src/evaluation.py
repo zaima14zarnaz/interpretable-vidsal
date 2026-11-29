@@ -1,6 +1,10 @@
 """
 Evaluate a saved checkpoint on the validation set.
 
+Model construction mirrors train.py: get_model_kwargs → build_model →
+verify stage4 bank → load checkpoint → verify patch-cluster metadata →
+optional TemporalFlowCache for validation.
+
 Edit the module-level constants below (especially CHECKPOINT_PATH) and run:
 
     python evaluation.py
@@ -31,7 +35,7 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 
 # ---------------------------------------------------------------------------
-# Edit these directly (no argparse).
+# Edit these directly (no argparse). Defaults mirror train.py.
 # ---------------------------------------------------------------------------
 CHECKPOINT_PATH = (
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/empty_prot_ckpt.pth"
@@ -50,6 +54,20 @@ EVALUATION_GPU_ID = 0  # Keep the original evaluation GPU selection explicit.
 SAVE_VAL_MAPS = False
 MAP_SAVE_INTERVAL = train_cfg.MAP_SAVE_INTERVAL if SAVE_VAL_MAPS else 10**9
 
+# Same knobs train.py exposes via CLI (defaults from train.py constants).
+TEMPORAL_CONCEPTS_ON = train_cfg.TEMPORAL_CONCEPTS_ON
+TEMPORAL_CACHE_DIR = train_cfg.TEMPORAL_CACHE_DIR
+TEMPORAL_CLUSTER_DIR = train_cfg.TEMPORAL_CLUSTER_DIR
+TEMPORAL_TOP_K = train_cfg.TEMPORAL_TOP_K
+TEMPORAL_EXPECTED_CLUSTERS = train_cfg.TEMPORAL_EXPECTED_CLUSTERS
+TEMPORAL_LOSS_WEIGHTS = dict(train_cfg.TEMPORAL_LOSS_WEIGHTS)
+VISUAL_CLUSTER_DIR = train_cfg.VISUAL_CLUSTER_DIR
+VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE = (
+    train_cfg.VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE
+)
+VISUAL_CLUSTER_SEED = train_cfg.VISUAL_CLUSTER_SEED
+TEMPORAL_VAL_SPLIT = "val"
+
 
 def _resolve_devices() -> Tuple[torch.device, torch.device]:
     """Place the backbone and head together on the selected evaluation GPU."""
@@ -65,65 +83,50 @@ def _resolve_devices() -> Tuple[torch.device, torch.device]:
     return torch.device("cpu"), torch.device("cpu")
 
 
-def build_model(
-    backbone_device: torch.device,
-    head_device: torch.device,
-    model_config: Optional[Dict[str, Any]] = None,
-) -> ExplainableVidSalModel:
-    """Use the checkpoint's architecture; fall back to train.py for older weights."""
-    config = train_cfg.get_model_kwargs()
-    if model_config is not None:
-        if not isinstance(model_config, dict):
-            raise TypeError("checkpoint['model_config'] must be a dictionary")
-        config.update(model_config)
-    # The full backbone weights are loaded from the evaluated checkpoint.
-    config["pretrained_backbone"] = False
-    config["backbone_gradient_checkpointing"] = False
-    return train_cfg.build_model(
-        backbone_device,
-        head_device,
-        model_kwargs=config,
+def get_model_kwargs() -> Dict[str, Any]:
+    """Same architecture configuration path as train.py main()."""
+    return train_cfg.get_model_kwargs(
+        visual_cluster_dir=VISUAL_CLUSTER_DIR,
+        visual_cluster_max_patches_per_prototype=VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE,
+        visual_cluster_seed=VISUAL_CLUSTER_SEED,
+        temporal_concepts_on=TEMPORAL_CONCEPTS_ON,
+        temporal_cache_dir=TEMPORAL_CACHE_DIR,
+        temporal_cluster_dir=TEMPORAL_CLUSTER_DIR,
+        temporal_top_k=TEMPORAL_TOP_K,
+        temporal_expected_clusters=TEMPORAL_EXPECTED_CLUSTERS,
+        temporal_loss_weights=TEMPORAL_LOSS_WEIGHTS,
+        window_len=WINDOW_LEN,
     )
 
 
-def load_checkpoint(
-    model: ExplainableVidSalModel,
-    checkpoint_path: str,
+def build_model(
+    backbone_device: torch.device,
+    head_device: torch.device,
     *,
-    checkpoint: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    if not os.path.isfile(checkpoint_path):
-        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-
-    if checkpoint is None:
-        checkpoint = train_cfg._read_checkpoint(checkpoint_path)
-    state_dict = checkpoint.get("model_state_dict")
-    if state_dict is None:
-        raise KeyError(
-            f"Checkpoint at {checkpoint_path} does not contain 'model_state_dict'."
-        )
-
-    missing, unexpected = model.load_state_dict(state_dict, strict=False)
-    if missing:
-        preview = ", ".join(missing[:5])
-        suffix = " ..." if len(missing) > 5 else ""
-        raise RuntimeError(
-            "Checkpoint is missing weights required by the current model: "
-            f"{preview}{suffix}"
-        )
-    if unexpected:
-        print(
-            f"Warning: ignored {len(unexpected)} checkpoint keys not used by the "
-            "current model (likely from an older architecture variant)."
-        )
-    return checkpoint
+    model_kwargs: Optional[Dict[str, Any]] = None,
+) -> ExplainableVidSalModel:
+    """Construct the model exactly as train.py does."""
+    kwargs = get_model_kwargs() if model_kwargs is None else dict(model_kwargs)
+    # Full weights come from the evaluated checkpoint; skip ImageNet/Kinetics init.
+    kwargs["pretrained_backbone"] = False
+    kwargs["backbone_gradient_checkpointing"] = False
+    return train_cfg.build_model(
+        backbone_device,
+        head_device,
+        model_kwargs=kwargs,
+    )
 
 
 def build_val_loader() -> Tuple[DataLoader, DatasetLoader]:
+    need_metadata = (
+        train_cfg.USE_CACHED_BACKBONE_FEATURES or TEMPORAL_CONCEPTS_ON
+    )
     val_dataset = DatasetLoader(
         VAL_DATASET_DIR,
         window_len=WINDOW_LEN,
         stride=32,
+        random_train_sampling=False,
+        return_sample_metadata=need_metadata,
     )
 
     loader_kwargs = {
@@ -155,23 +158,41 @@ def evaluate_checkpoint(
     device = head_device
     print(f"Backbone device: {backbone_device} | Head device: {head_device}")
     print(f"Loading checkpoint: {checkpoint_path}")
+    print(
+        "Auxiliary-loss switches | "
+        f"visual_concept_on={train_cfg.VISUAL_CONCEPT_ON} | "
+        f"temporal_concepts_on={TEMPORAL_CONCEPTS_ON} | "
+        f"top_k={train_cfg.MODEL_TOP_K}"
+    )
+
+    model_kwargs = get_model_kwargs()
+    model = build_model(
+        backbone_device, head_device, model_kwargs=model_kwargs
+    )
+    temporal_cache = (
+        train_cfg.TemporalFlowCache(model_kwargs["temporal_cache_dir"], model)
+        if TEMPORAL_CONCEPTS_ON
+        else None
+    )
+
+    # Same pre-batch bank checks as train.py.
+    train_cfg._verify_stage4_patch_cluster_bank(model)
 
     checkpoint = train_cfg._read_checkpoint(checkpoint_path)
-    model_config = checkpoint.get("model_config")
-    if model_config is None:
-        print(
-            "Checkpoint has no model_config; using train.py configuration "
-            f"(top_k={train_cfg.MODEL_TOP_K}). For older checkpoints, set "
-            "MODEL_TOP_K to the value used during their training."
-        )
-    model = build_model(backbone_device, head_device, model_config=model_config)
-    load_checkpoint(model, checkpoint_path, checkpoint=checkpoint)
+    train_cfg._load_model_checkpoint(model, checkpoint, checkpoint_path)
+    train_cfg._verify_patch_cluster_checkpoint_metadata(
+        model,
+        checkpoint,
+        is_resume=False,
+        checkpoint_path=checkpoint_path,
+    )
     print(f"Evaluating with top_k={model.concept_creations['stage4'].top_k}")
-    val_loader, val_dataset = build_val_loader()
 
+    val_loader, val_dataset = build_val_loader()
     print(
         f"Val: {len(val_dataset)} windows ({VAL_DATASET_DIR}) | "
-        f"window_len={WINDOW_LEN} | batch_size={BATCH_SIZE}"
+        f"window_len={WINDOW_LEN} | batch_size={BATCH_SIZE} | "
+        f"temporal_cache={'on' if temporal_cache is not None else 'off'}"
     )
 
     # Reuse train.py validation: CC/SIM/NSS with empty fixation maps excluded
@@ -185,6 +206,8 @@ def evaluate_checkpoint(
             device,
             epoch=int(checkpoint.get("epoch", 0)),
             output_dir=OUTPUT_DIR,
+            temporal_cache=temporal_cache,
+            temporal_split=TEMPORAL_VAL_SPLIT,
         )
     finally:
         train_cfg.MAP_SAVE_INTERVAL = original_map_interval
@@ -198,6 +221,7 @@ def evaluate_checkpoint(
         "batch_size": BATCH_SIZE,
         "backbone_device": str(backbone_device),
         "head_device": str(head_device),
+        "temporal_concepts_on": TEMPORAL_CONCEPTS_ON,
         "mean_loss": float(val_loss),
         "metrics": val_metrics or {},
         "checkpoint_epoch": checkpoint.get("epoch"),

@@ -14,6 +14,38 @@ Backbone stage features feed the concept modules and decoder directly. The
 optional temporal feature infusion branch has been removed. Legacy constructor
 options for that branch are accepted only for disabled configurations; loading
 old model checkpoints discards only temporal_feature_infusers.* weights.
+
+strict_gated_decoder=True makes the prototype gates the only route to the
+final map: every gate is a full gate (strength 1.0), and every decoder stage
+after the first uses only the previous stage's gated last frame (no fresh
+backbone features, no ungated earlier frames). Parameters are unchanged, so
+existing checkpoints load, but behaviour changes and the model needs training.
+
+mask_only_decoder=True (implies strict_gated_decoder) also removes backbone
+content and temporal context from the first decode stage: that stage sees only
+the last frame, and its content is a learned embedding of its own prototype
+gate map. Everything after it is learned upsampling plus the finer gates. The
+backbone still produces the patch features that the prototype activations,
+and therefore the gates, are computed from.
+
+source_weighted_gate=True replaces the single slot softmax with per-source gates.
+Visual and temporal slots are scored separately (own score heads, no absolute
+position in their tokens). An optional learned position prior map (stage 4 by
+default) is a third source. Per-patch source weights come from a softmax over
+the three sources, using only activation-weighted prototype summaries (never
+backbone features). Gate = sum_s weight_s * map_s, normalised to mean 1, so every
+patch's gate splits exactly into source shares and then into prototype shares.
+The position source can be dropped at random in training, and any source can be
+removed at test time with ablate_gate_sources(model, names).
+
+detach_decoder_concept_inputs=True gives the decoder detached copies of the concept
+modules' outputs (activations, prototypes, concept representation, temporal
+evidence). Saliency gradients then cannot reshape the prototype assignments; only
+the concept losses train them. Needs use_shared_concept_activations=True.
+freeze_prototype_projections=True freezes concept_proto_proj / temporal_proto_proj
+at an orthogonal initialisation. compute_projection_isometry=True makes the model
+return projection_isometry_loss (cosine geometry of projected prototypes versus the
+bank), weighted in losses.compute_total_loss by lambda_projection_isometry.
 """
 
 from __future__ import annotations
@@ -441,10 +473,24 @@ class ExplainableVidSalModel(nn.Module):
         prototype_spatial_mask_strength: float = 1.0,
         fine_unary_mask_strength: float = 0.6,
         stage2_backbone_fusion_enabled: bool = True,
+        strict_gated_decoder: bool = False,
+        mask_only_decoder: bool = False,
+        source_weighted_gate: bool = False,
+        position_prior_stages: Tuple[str, ...] = ("stage4",),
+        position_prior_resolution: Tuple[int, int] = (7, 12),
+        position_prior_init: Optional[Any] = None,
+        position_source_dropout: float = 0.1,
+        detach_decoder_concept_inputs: bool = False,
+        freeze_prototype_projections: bool = False,
+        compute_projection_isometry: bool = False,
         visual_cluster_dir: Optional[str] = None,
         visual_cluster_max_patches_per_prototype: int = 0,
         visual_cluster_seed: int = 42,
         visual_cluster_expected_checkpoint_sha256: Optional[str] = None,
+        visual_anchor_weight: float = 0.0,
+        visual_anchor_proto_weight: float = 0.0,
+        visual_anchor_pool_per_cluster: int = 32,
+        visual_anchor_batch_size: int = 512,
         visual_appearance_patch_size: int = 16,
         temporal_cache_dir: Optional[str] = None,
         temporal_top_k: Optional[int] = None,
@@ -522,6 +568,10 @@ class ExplainableVidSalModel(nn.Module):
                 visual_cluster_max_patches_per_prototype=self.visual_cluster_max_patches_per_prototype,
                 visual_cluster_seed=self.visual_cluster_seed,
                 visual_cluster_expected_checkpoint_sha256=self.visual_cluster_expected_checkpoint_sha256,
+                visual_anchor_weight=visual_anchor_weight,
+                visual_anchor_proto_weight=visual_anchor_proto_weight,
+                visual_anchor_pool_per_cluster=visual_anchor_pool_per_cluster,
+                visual_anchor_batch_size=visual_anchor_batch_size,
             )
         if temporal_cache_dir is not None and "stage4" not in self.backbone_stages:
             raise ValueError("The temporal bank requires stage4 backbone features.")
@@ -553,10 +603,20 @@ class ExplainableVidSalModel(nn.Module):
             prototype_spatial_mask_strength=prototype_spatial_mask_strength,
             fine_unary_mask_strength=fine_unary_mask_strength,
             stage2_backbone_fusion_enabled=stage2_backbone_fusion_enabled,
+            strict_gated_decoder=strict_gated_decoder,
+            mask_only_decoder=mask_only_decoder,
+            source_weighted_gate=source_weighted_gate,
+            position_prior_stages=position_prior_stages,
+            position_prior_resolution=position_prior_resolution,
+            position_prior_init=_load_position_prior_array(position_prior_init),
+            position_source_dropout=position_source_dropout,
+            detach_concept_inputs=detach_decoder_concept_inputs,
+            freeze_prototype_projections=freeze_prototype_projections,
             temporal_concept_dim=(
                 concept_dim if self.temporal_concept_creation is not None else None
             ),
         )
+        self.compute_projection_isometry = bool(compute_projection_isometry)
         if freeze_backbone:
             self.freeze_backbone()
         self._backbone_device: Optional[torch.device] = None
@@ -587,6 +647,51 @@ class ExplainableVidSalModel(nn.Module):
             unexpected_keys,
             error_msgs,
         )
+
+    def initialize_visual_prototypes_from_bank(self, **kwargs: Any) -> Dict[str, Any]:
+        """Initialize stage4 visual prototypes from the fixed cluster bank and warm-start
+        the visual encoder (see VisualConceptCreation.initialize_visual_prototypes_from_bank).
+        Call once before training, after moving the model to its device, and not when
+        resuming from a checkpoint. Keyword arguments are forwarded unchanged."""
+        results = {}
+        for name, module in self.concept_creations.items():
+            if getattr(module, "stage_name", None) == "stage4":
+                results[name] = module.initialize_visual_prototypes_from_bank(**kwargs)
+        return results
+
+    def prototype_projection_isometry_loss(self) -> torch.Tensor:
+        """Keep the decoder's prototype projections faithful to the bank geometry.
+
+        For each stage, compares pairwise cosines of the normalised projected bank
+        with those of the normalised bank. The bank is detached, so only the
+        projections are pulled; a perfect isometry gives 0."""
+
+        def one(bank: torch.Tensor, proj: nn.Module) -> torch.Tensor:
+            c = F.normalize(bank.detach().float(), dim=-1)
+            p = F.normalize(proj(c.to(proj.weight.dtype)).float(), dim=-1)
+            off = ~torch.eye(c.shape[0], dtype=torch.bool, device=c.device)
+            return ((p @ p.T - c @ c.T)[off]).square().mean()
+
+        terms: List[torch.Tensor] = []
+        blocks = self.saliency_prediction.fusion_blocks
+        for stage, block in blocks.items():
+            if block.concept_proto_proj is not None and stage in self.concept_creations:
+                terms.append(
+                    one(self.concept_creations[stage].visual_concepts, block.concept_proto_proj)
+                )
+            if (
+                block.temporal_proto_proj is not None
+                and self.temporal_concept_creation is not None
+            ):
+                terms.append(
+                    one(
+                        self.temporal_concept_creation.temporal_concepts,
+                        block.temporal_proto_proj,
+                    )
+                )
+        if not terms:
+            return next(self.parameters()).sum() * 0.0
+        return torch.stack(terms).mean()
 
     @property
     def input_device(self) -> torch.device:
@@ -922,7 +1027,13 @@ class ExplainableVidSalModel(nn.Module):
                 stage: tuple(decoder_features_dict[stage].shape)
                 for stage in self.backbone_stages
             }
+            extra: Dict[str, Any] = {}
+            if self.compute_projection_isometry and self.training:
+                extra["projection_isometry_loss"] = (
+                    self.prototype_projection_isometry_loss()
+                )
             return {
+                **extra,
                 "saliency_map": pred_out["saliency_map"],
                 "saliency_logits": pred_out["saliency_logits"],
                 "concept_out": concept_outs,
@@ -1049,6 +1160,10 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
         visual_cluster_max_patches_per_prototype: int = 0,
         visual_cluster_seed: int = 42,
         visual_cluster_expected_checkpoint_sha256: Optional[str] = None,
+        visual_anchor_weight: float = 0.0,
+        visual_anchor_proto_weight: float = 0.0,
+        visual_anchor_pool_per_cluster: int = 32,
+        visual_anchor_batch_size: int = 512,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -1161,6 +1276,25 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
         self.visual_cluster_expected_checkpoint_sha256 = (
             visual_cluster_expected_checkpoint_sha256
         )
+        for _name, _value in (
+            ("visual_anchor_weight", visual_anchor_weight),
+            ("visual_anchor_proto_weight", visual_anchor_proto_weight),
+        ):
+            if not isinstance(_value, (int, float)) or isinstance(_value, bool) or _value < 0:
+                raise ValueError(f"{_name} must be a number >= 0.")
+        for _name, _value in (
+            ("visual_anchor_pool_per_cluster", visual_anchor_pool_per_cluster),
+            ("visual_anchor_batch_size", visual_anchor_batch_size),
+        ):
+            if isinstance(_value, bool) or not isinstance(_value, int) or _value < 1:
+                raise ValueError(f"{_name} must be a positive integer.")
+        # Cluster-label anchoring: replay CE (patch -> its fixed cluster id) trains the
+        # encoder and prototypes; the proto term pulls prototype j toward the encoded
+        # mean of cluster j. Both are stage4-only and training-only.
+        self.visual_anchor_weight = float(visual_anchor_weight)
+        self.visual_anchor_proto_weight = float(visual_anchor_proto_weight)
+        self.visual_anchor_pool_per_cluster = int(visual_anchor_pool_per_cluster)
+        self.visual_anchor_batch_size = int(visual_anchor_batch_size)
         self.visual_encoder = nn.Sequential(
             nn.Linear(in_channels, hidden_dim),
             nn.GELU(),
@@ -1194,6 +1328,9 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
         self._cluster_counts = torch.empty(0, dtype=torch.long)
         self._cluster_rgb_sorted = ()
         self._cluster_rgb_prefix = ()
+        self._anchor_pool_features = torch.empty(0, dtype=torch.float32)
+        self._anchor_cluster_means = torch.empty(0, dtype=torch.float32)
+        self._anchor_pool_labels = torch.empty(0, dtype=torch.long)
         self._appearance_forward_count = 0
         self.reset_appearance_forward_counter()
         if (
@@ -1206,13 +1343,19 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
             and (Path(self.visual_cluster_dir) / "manifest.json").is_file()
         ):
             self.load_visual_patch_clusters()
+        if self.stage_name == "stage4" and (
+            self.visual_anchor_weight > 0 or self.visual_anchor_proto_weight > 0
+        ):
+            self.build_visual_anchor_pool()
 
     _CLUSTER_FLOAT_TENSORS = (
         "_cluster_feature_mean",
         "_cluster_structure_mean",
         "_cluster_flat_fraction",
+        "_anchor_pool_features",
+        "_anchor_cluster_means",
     )
-    _CLUSTER_INT_TENSORS = ("_cluster_counts",)
+    _CLUSTER_INT_TENSORS = ("_cluster_counts", "_anchor_pool_labels")
 
     def _apply(self, fn, recurse=True):
         # References move with the module but retain FP32, including under half().
@@ -1695,6 +1838,12 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
             cached_backbone_features,
             return_losses,
         )
+        if losses and "loss_total_concept" in losses:
+            anchor = self._visual_anchor_losses(visual_out["visual_patch_embeddings"])
+            losses.update(anchor)
+            losses["loss_total_concept"] = (
+                losses["loss_total_concept"] + anchor["loss_visual_anchor_weighted"]
+            )
         return {
             "losses": losses,
             "active_visual_prototypes": visual_out["active_visual_prototypes"],
@@ -1746,6 +1895,269 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
         }
 
     @torch.no_grad()
+    # ------------------------------------------------------------------
+    # Bank-based prototype initialization and cluster-label anchoring
+    # ------------------------------------------------------------------
+    def _bank_root(self, directory: Optional[str] = None) -> Path:
+        root = Path(directory or self.visual_cluster_dir).expanduser().resolve()
+        manifest_path = root / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f"Fixed patch clusters not found: {manifest_path}. Run form_patch_clusters.py first."
+            )
+        manifest = json.loads(manifest_path.read_bytes())
+        if (
+            manifest.get("format_version") != "fixed_stage4_patch_clusters_v1"
+            or manifest.get("status") != "complete"
+            or manifest.get("stage") != "stage4"
+        ):
+            raise ValueError(
+                "Expected a complete fixed_stage4_patch_clusters_v1 stage4 reference bank."
+            )
+        if int(manifest["num_prototypes"]) != self.num_visual_concepts:
+            raise ValueError(
+                f"Cluster count {manifest['num_prototypes']} != stage4 prototype count {self.num_visual_concepts}."
+            )
+        if int(manifest["feature_dim"]) != self.in_channels:
+            raise ValueError(
+                f"Cluster feature dimension {manifest['feature_dim']} != stage4 channels {self.in_channels}."
+            )
+        return root
+
+    def _read_bank_pool(
+        self, per_cluster: int, seed: int, directory: Optional[str] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Class-balanced sample of L2-normalized reference features (CPU fp32).
+
+        Uses the same normalization as the live path (``_flatten_features``), so
+        pool vectors are in the same space as live patch features.
+        Returns (features [n, C], cluster ids [n])."""
+        root = self._bank_root(directory)
+        feature = np.load(
+            root / "descriptors/feature.npy", mmap_mode="r", allow_pickle=False
+        )
+        labels = np.load(
+            root / "descriptors/prototype_ids.npy", mmap_mode="r", allow_pickle=False
+        ).astype(np.int64)
+        m = self.num_visual_concepts
+        if labels.shape[0] != feature.shape[0] or feature.shape[1] != self.in_channels:
+            raise ValueError("Cluster descriptor arrays disagree in shape.")
+        if labels.min() < 0 or labels.max() >= m:
+            raise ValueError("Reference prototype IDs are outside the model bank.")
+        counts = np.bincount(labels, minlength=m)
+        if (counts == 0).any():
+            raise ValueError("Every stage4 prototype requires a nonempty reference cluster.")
+        order = np.argsort(labels, kind="stable")
+        bounds = np.concatenate(([0], np.cumsum(counts)))
+        picks = []
+        for j in range(m):
+            idx = order[bounds[j] : bounds[j + 1]]
+            if per_cluster > 0 and len(idx) > per_cluster:
+                rng = np.random.default_rng(np.random.SeedSequence([int(seed), j]))
+                idx = np.sort(rng.choice(idx, size=per_cluster, replace=False))
+            picks.append(idx)
+        index = np.concatenate(picks)
+        y = np.concatenate(
+            [np.full(len(p), j, dtype=np.int64) for j, p in enumerate(picks)]
+        )
+        f = np.asarray(feature[index], dtype=np.float64)
+        if not np.isfinite(f).all():
+            raise ValueError("Non-finite values in reference features.")
+        scales = np.max(np.abs(f), axis=1, keepdims=True)
+        scaled = f / np.maximum(scales, 1e-12)
+        norms = np.linalg.norm(scaled, axis=1, keepdims=True)
+        keep = (norms[:, 0] * scales[:, 0]) >= 1e-12
+        unit = scaled[keep] / norms[keep]
+        y = y[keep]
+        if np.bincount(y, minlength=m).min() == 0:
+            raise ValueError("A reference cluster has no valid (nonzero) features.")
+        return (
+            torch.from_numpy(np.ascontiguousarray(unit.astype(np.float32))),
+            torch.from_numpy(y),
+        )
+
+    def _encode_no_dropout(self, x: torch.Tensor) -> torch.Tensor:
+        """``visual_encoder`` forward with dropout bypassed (deterministic)."""
+        for layer in self.visual_encoder:
+            if isinstance(layer, nn.Dropout):
+                continue
+            x = layer(x)
+        return x
+
+    @staticmethod
+    def _class_means(x: torch.Tensor, y: torch.Tensor, m: int) -> torch.Tensor:
+        sums = torch.zeros(m, x.shape[1], dtype=x.dtype, device=x.device)
+        sums.index_add_(0, y, x)
+        counts = torch.bincount(y, minlength=m).clamp_min(1).to(x.dtype)[:, None]
+        return sums / counts
+
+    def initialize_visual_prototypes_from_bank(
+        self,
+        directory: Optional[str] = None,
+        *,
+        pool_per_cluster: int = 128,
+        init: str = "embedding_mean",
+        warmstart_steps: int = 300,
+        warmstart_batch_size: int = 2048,
+        warmstart_lr: float = 1e-3,
+        seed: int = 0,
+        chunk_size: int = 8192,
+    ) -> Dict[str, Any]:
+        """Initialize ``visual_concepts`` from the fixed bank and warm-start the encoder.
+
+        1. Prototype j <- normalize(encoder(cluster-j reference features)) where
+           ``init="embedding_mean"`` (default) averages the encoded members and
+           ``init="feature_mean"`` encodes the mean unit feature of cluster j.
+        2. Warm-start: ``warmstart_steps`` of AdamW on the encoder and prototypes with
+           cross-entropy (patch -> its cluster id) at the assignment temperature, on a
+           class-balanced pool of reference patches.
+        3. Re-set each prototype to its cluster's mean embedding under the warmed encoder.
+        Call once, before training and not when resuming from a checkpoint.
+        Returns before/after diagnostics (top-1 cluster accuracy, mean cosine to own
+        prototype) measured on the pool."""
+        if self.stage_name != "stage4":
+            return {"initialized": False, "reason": "stage_excluded"}
+        if init not in ("embedding_mean", "feature_mean"):
+            raise ValueError("init must be 'embedding_mean' or 'feature_mean'.")
+        param = self.visual_concepts
+        device, dtype = param.device, param.dtype
+        m = self.num_visual_concepts
+        x_cpu, y_cpu = self._read_bank_pool(pool_per_cluster, seed, directory)
+        x = x_cpu.to(device=device, dtype=dtype)
+        y = y_cpu.to(device=device)
+        tau = max(float(self.visual_assignment_temperature), 1e-08)
+
+        def embed_all() -> torch.Tensor:
+            with torch.no_grad():
+                return torch.cat(
+                    [
+                        F.normalize(self._encode_no_dropout(x[s : s + chunk_size]), dim=-1)
+                        for s in range(0, x.shape[0], chunk_size)
+                    ]
+                )
+
+        def set_prototypes() -> None:
+            with torch.no_grad():
+                if init == "feature_mean":
+                    means = F.normalize(self._class_means(x, y, m), dim=-1)
+                    proto = F.normalize(self._encode_no_dropout(means), dim=-1)
+                else:
+                    proto = F.normalize(self._class_means(embed_all(), y, m), dim=-1)
+                param.copy_(proto)
+
+        def stats() -> Dict[str, float]:
+            with torch.no_grad():
+                sim = embed_all() @ F.normalize(param, dim=-1).T
+                return {
+                    "top1_cluster_accuracy": float(
+                        (sim.argmax(dim=-1) == y).float().mean().item()
+                    ),
+                    "mean_cosine_to_own_prototype": float(
+                        sim.gather(1, y[:, None]).mean().item()
+                    ),
+                }
+
+        set_prototypes()
+        before = stats()
+        if warmstart_steps > 0:
+            optimizer = torch.optim.AdamW(
+                list(self.visual_encoder.parameters()) + [param],
+                lr=float(warmstart_lr),
+                weight_decay=0.0,
+            )
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(int(seed))
+            batch = min(int(warmstart_batch_size), int(x.shape[0]))
+            previous_mode = self.visual_encoder.training
+            self.visual_encoder.train()
+            with torch.enable_grad():
+                for _ in range(int(warmstart_steps)):
+                    idx = torch.randint(0, x.shape[0], (batch,), generator=generator).to(device)
+                    q = F.normalize(self.visual_encoder(x[idx]), dim=-1)
+                    c = F.normalize(param, dim=-1)
+                    loss = F.cross_entropy((q @ c.T).float() / tau, y[idx])
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    optimizer.step()
+            self.visual_encoder.train(previous_mode)
+            set_prototypes()
+        after = stats()
+        return {
+            "initialized": True,
+            "init": init,
+            "pool_patches": int(x.shape[0]),
+            "warmstart_steps": int(warmstart_steps),
+            "before": before,
+            "after": after,
+        }
+
+    @torch.no_grad()
+    def build_visual_anchor_pool(self, directory: Optional[str] = None) -> Dict[str, Any]:
+        """Cache a class-balanced reference pool and per-cluster mean features for anchoring."""
+        if self.stage_name != "stage4":
+            return {"loaded": False, "reason": "stage_excluded"}
+        x, y = self._read_bank_pool(
+            self.visual_anchor_pool_per_cluster, self.visual_cluster_seed, directory
+        )
+        device = self.visual_concepts.device
+        means = F.normalize(self._class_means(x, y, self.num_visual_concepts), dim=-1)
+        self._anchor_pool_features = x.to(device=device)
+        self._anchor_pool_labels = y.to(device=device)
+        self._anchor_cluster_means = means.to(device=device)
+        return {
+            "loaded": True,
+            "pool_patches": int(x.shape[0]),
+            "per_cluster": self.visual_anchor_pool_per_cluster,
+        }
+
+    def _visual_anchor_losses(self, reference: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Cluster-label anchors for the visual prototype bank (stage4, training only).
+
+        loss_visual_anchor_cls : replay cross-entropy; reference patches sampled from the
+            fixed bank must be assigned to their own cluster's prototype. Trains the
+            encoder and prototypes.
+        loss_visual_anchor_proto : squared distance between normalized prototype j and the
+            (detached) encoding of cluster j's mean reference feature. Trains prototypes only.
+        """
+        zero = reference.sum() * 0.0
+        out = {
+            "loss_visual_anchor_cls": zero,
+            "loss_visual_anchor_proto": zero,
+            "loss_visual_anchor_weighted": zero,
+        }
+        if (
+            self.stage_name != "stage4"
+            or not self.training
+            or not torch.is_grad_enabled()
+            or (self.visual_anchor_weight <= 0 and self.visual_anchor_proto_weight <= 0)
+        ):
+            return out
+        if self._anchor_pool_labels.numel() == 0:
+            raise RuntimeError(
+                "Anchor pool is empty; call build_visual_anchor_pool() before training."
+            )
+        c = F.normalize(self.visual_concepts, dim=-1).float()
+        total = zero
+        if self.visual_anchor_weight > 0:
+            pool, labels = self._anchor_pool_features, self._anchor_pool_labels
+            batch = min(self.visual_anchor_batch_size, int(pool.shape[0]))
+            idx = torch.randint(0, pool.shape[0], (batch,), device=pool.device)
+            q = F.normalize(self.visual_encoder(pool[idx]), dim=-1).float()
+            tau = max(float(self.visual_assignment_temperature), 1e-08)
+            cls = F.cross_entropy(q @ c.T / tau, labels[idx])
+            out["loss_visual_anchor_cls"] = cls
+            total = total + self.visual_anchor_weight * cls
+        if self.visual_anchor_proto_weight > 0:
+            with torch.no_grad():
+                target = F.normalize(
+                    self._encode_no_dropout(self._anchor_cluster_means), dim=-1
+                ).float()
+            proto = (c - target).pow(2).sum(dim=-1).mean()
+            out["loss_visual_anchor_proto"] = proto
+            total = total + self.visual_anchor_proto_weight * proto
+        out["loss_visual_anchor_weighted"] = total
+        return out
+
     def load_visual_patch_clusters(
         self, directory: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -2294,6 +2706,23 @@ def _gather_active_visual_activations(
     )
 
 
+def _detached_concept_out(concept_out: Dict[str, Any]) -> Dict[str, Any]:
+    """Shallow copy whose tensors (and nested temporal_out tensors) are detached.
+
+    The original dict is untouched, so the concept losses still see live tensors."""
+    copied: Dict[str, Any] = {}
+    for key, value in concept_out.items():
+        if key == "losses":
+            continue
+        if torch.is_tensor(value):
+            copied[key] = value.detach()
+        elif key == "temporal_out" and isinstance(value, dict):
+            copied[key] = _detached_concept_out(value)
+        else:
+            copied[key] = value
+    return copied
+
+
 def _build_shared_visual_modality_from_concept_out(
     concept_out: Dict[str, Any], *, concept_proto_proj: nn.Linear
 ) -> Dict[str, torch.Tensor]:
@@ -2685,6 +3114,30 @@ def _masked_softmax(
     return torch.where(normalizer > 0, weights, torch.zeros_like(weights))
 
 
+def _load_position_prior_array(init: Any) -> Optional[torch.Tensor]:
+    """Mean-saliency prior as a float32 [h, w] tensor (array, tensor, or .npy path)."""
+    if init is None:
+        return None
+    if isinstance(init, (str, os.PathLike)):
+        init = np.load(str(init))
+    if not torch.is_tensor(init):
+        init = np.asarray(init)
+    return torch.as_tensor(init, dtype=torch.float32)
+
+
+def _position_prior_logits(prior: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
+    """Logits of a spatial softmax proportional to a nonnegative mean-saliency map."""
+    prior = torch.as_tensor(prior, dtype=torch.float32)
+    if prior.dim() != 2:
+        raise ValueError(f"position prior must be [h, w], got {tuple(prior.shape)}")
+    if tuple(prior.shape) != tuple(size):
+        prior = F.interpolate(
+            prior[None, None], size=tuple(size), mode="bilinear", align_corners=False
+        )[0, 0]
+    prior = prior.clamp_min(0.0) + 1e-06
+    return (prior / prior.mean()).log()
+
+
 def _sinusoidal_2d_encoding(
     x: torch.Tensor, y: torch.Tensor, num_frequencies: int
 ) -> torch.Tensor:
@@ -2719,6 +3172,12 @@ class DecoderBlock(nn.Module):
         fine_unary_mask_strength: float = 1.0,
         include_backbone_in_fusion: bool = True,
         temporal_concept_dim: Optional[int] = None,
+        seed_from_mask: bool = False,
+        source_weighted_gate: bool = False,
+        enable_position_source: bool = False,
+        position_prior_resolution: Tuple[int, int] = (7, 12),
+        position_prior_init: Optional[torch.Tensor] = None,
+        position_source_dropout: float = 0.0,
     ):
         super().__init__()
         if assignment_temperature <= 0.0:
@@ -2768,15 +3227,48 @@ class DecoderBlock(nn.Module):
             if temporal_concept_dim is not None
             else None
         )
+        self.source_weighted_gate = bool(source_weighted_gate) and priority_mode in (
+            "pairwise",
+            "unary_mask",
+        )
+        # Source-weighted tokens hold one source each, so no cross-source half.
         self.token_dim = (
-            self.mask_embed_dim * (2 if self.temporal_proto_proj is not None else 1)
+            self.mask_embed_dim
+            * (
+                2
+                if (self.temporal_proto_proj is not None and not self.source_weighted_gate)
+                else 1
+            )
             + self.pos_dim
             + 1
         )
+        if not 0.0 <= position_source_dropout < 1.0:
+            raise ValueError(
+                f"position_source_dropout must be in [0, 1), got {position_source_dropout}"
+            )
+        self.position_source_dropout = float(position_source_dropout)
+        self.enable_position_source = bool(enable_position_source) and self.source_weighted_gate
+        self.ablated_sources: Tuple[str, ...] = ()
+        if self.enable_position_source:
+            h0, w0 = int(position_prior_resolution[0]), int(position_prior_resolution[1])
+            if h0 < 1 or w0 < 1:
+                raise ValueError("position_prior_resolution must be positive.")
+            self.position_prior = nn.Parameter(
+                torch.zeros(h0, w0)
+                if position_prior_init is None
+                else _position_prior_logits(position_prior_init, (h0, w0))
+            )
+            self.position_summary_proj = nn.Linear(1, self.mask_embed_dim)
+        else:
+            self.position_prior = None
+            self.position_summary_proj = None
         self.prototype_spatial_mask_strength = float(prototype_spatial_mask_strength)
         self.prototype_application_position = "post_refine"
         self.fine_unary_mask_strength = float(fine_unary_mask_strength)
         self.include_backbone_in_fusion = bool(include_backbone_in_fusion)
+        self.seed_from_mask = bool(seed_from_mask)
+        if self.seed_from_mask and self.priority_mode not in ("pairwise", "unary_mask"):
+            raise ValueError("seed_from_mask requires a prototype gate (pairwise or unary_mask).")
         priority_hidden = max(int(decoder_channels), 32)
         self.feature_proj = Conv3DGNAct(
             feature_channels, decoder_channels, kernel_size=1, padding=0
@@ -2794,6 +3286,19 @@ class DecoderBlock(nn.Module):
         self.refine1 = Residual3DRefineBlock(decoder_channels, dropout=dropout)
         self.refine2 = Residual3DRefineBlock(decoder_channels, dropout=dropout)
         self.prev_scale = nn.Parameter(torch.tensor(1.0))
+        self.mask_seed = (
+            nn.Sequential(
+                nn.Conv3d(
+                    3 if self.source_weighted_gate else 1,
+                    decoder_channels,
+                    kernel_size=1,
+                ),
+                nn.GroupNorm(_pick_num_groups(decoder_channels), decoder_channels),
+                nn.ReLU(),
+            )
+            if self.seed_from_mask
+            else None
+        )
         if self.priority_mode in ("pairwise", "unary_mask"):
             self.feature_token_proj = (
                 None
@@ -2801,10 +3306,14 @@ class DecoderBlock(nn.Module):
                 else nn.Linear(decoder_channels, self.mask_embed_dim)
             )
             self.concept_proto_proj = nn.Linear(concept_dim, self.mask_embed_dim)
-            self.unary_priority_mlp = nn.Sequential(
-                nn.Linear(self.token_dim, priority_hidden),
-                nn.ReLU(),
-                nn.Linear(priority_hidden, 1, bias=False),
+            self.unary_priority_mlp = (
+                None
+                if self.source_weighted_gate
+                else nn.Sequential(
+                    nn.Linear(self.token_dim, priority_hidden),
+                    nn.ReLU(),
+                    nn.Linear(priority_hidden, 1, bias=False),
+                )
             )
             self.null_prototype = nn.Parameter(torch.randn(self.concept_dim) * 0.02)
         else:
@@ -2813,18 +3322,22 @@ class DecoderBlock(nn.Module):
             self.unary_priority_mlp = None
             self.null_prototype = None
         if self.priority_mode == "pairwise":
-            self.factor_query = nn.Sequential(
-                nn.Linear(self.token_dim, priority_hidden),
-                nn.ReLU(),
-                nn.Linear(priority_hidden, self.factorized_rank, bias=False),
-            )
-            self.factor_key = nn.Sequential(
-                nn.Linear(self.token_dim, priority_hidden),
-                nn.ReLU(),
-                nn.Linear(priority_hidden, self.factorized_rank, bias=False),
-            )
-            nn.init.normal_(self.factor_query[-1].weight, std=0.001)
-            nn.init.normal_(self.factor_key[-1].weight, std=0.0012)
+            if self.source_weighted_gate:
+                self.factor_query = None
+                self.factor_key = None
+            else:
+                self.factor_query = nn.Sequential(
+                    nn.Linear(self.token_dim, priority_hidden),
+                    nn.ReLU(),
+                    nn.Linear(priority_hidden, self.factorized_rank, bias=False),
+                )
+                self.factor_key = nn.Sequential(
+                    nn.Linear(self.token_dim, priority_hidden),
+                    nn.ReLU(),
+                    nn.Linear(priority_hidden, self.factorized_rank, bias=False),
+                )
+                nn.init.normal_(self.factor_query[-1].weight, std=0.001)
+                nn.init.normal_(self.factor_key[-1].weight, std=0.0012)
             self.raw_spatial_frequency_weights = nn.Parameter(
                 torch.zeros(2 * self.pos_num_frequencies)
             )
@@ -2836,6 +3349,53 @@ class DecoderBlock(nn.Module):
             self.raw_pairwise_strength = None
             self.raw_spatial_frequency_weights = None
             self.raw_spatial_strength = None
+        if self.source_weighted_gate:
+            prototype_sources = ["visual"]
+            if self.temporal_proto_proj is not None:
+                prototype_sources.append("temporal")
+
+            def _unary_head() -> nn.Sequential:
+                return nn.Sequential(
+                    nn.Linear(self.token_dim, priority_hidden),
+                    nn.ReLU(),
+                    nn.Linear(priority_hidden, 1, bias=False),
+                )
+
+            def _factor_head(std: float) -> nn.Sequential:
+                head = nn.Sequential(
+                    nn.Linear(self.token_dim, priority_hidden),
+                    nn.ReLU(),
+                    nn.Linear(priority_hidden, self.factorized_rank, bias=False),
+                )
+                nn.init.normal_(head[-1].weight, std=std)
+                return head
+
+            self.source_unary_mlps = nn.ModuleDict(
+                {name: _unary_head() for name in prototype_sources}
+            )
+            if self.priority_mode == "pairwise":
+                self.source_factor_query = nn.ModuleDict(
+                    {name: _factor_head(0.001) for name in prototype_sources}
+                )
+                self.source_factor_key = nn.ModuleDict(
+                    {name: _factor_head(0.0012) for name in prototype_sources}
+                )
+            else:
+                self.source_factor_query = None
+                self.source_factor_key = None
+            # Order: visual, temporal, position. Zero init gives equal source weights.
+            self.source_weight_mlp = nn.Sequential(
+                nn.Linear(3 * self.mask_embed_dim, priority_hidden),
+                nn.ReLU(),
+                nn.Linear(priority_hidden, 3),
+            )
+            nn.init.zeros_(self.source_weight_mlp[-1].weight)
+            nn.init.zeros_(self.source_weight_mlp[-1].bias)
+        else:
+            self.source_unary_mlps = None
+            self.source_factor_query = None
+            self.source_factor_key = None
+            self.source_weight_mlp = None
 
     @property
     def spatial_strength(self) -> torch.Tensor:
@@ -2928,8 +3488,12 @@ class DecoderBlock(nn.Module):
         projected_prototypes: torch.Tensor,
         activations: torch.Tensor,
         concept_id_offset: int = 0,
+        include_position: bool = True,
     ) -> Dict[str, torch.Tensor]:
-        """One token per activation: [normalized prototype, position, strength]."""
+        """One token per activation: [normalized prototype, position, strength].
+
+        include_position=False zeroes the absolute-position part; the pairwise
+        spatial kernel still sees coordinates, but only through differences."""
         if projected_prototypes.dim() != 6:
             raise ValueError(
                 f"projected_prototypes must be [B,T,H,W,K,embed_dim], got {tuple(projected_prototypes.shape)}"
@@ -2954,6 +3518,8 @@ class DecoderBlock(nn.Module):
             .reshape(B, T, N, self.pos_dim)
         )
         act_flat = activations.permute(0, 1, 3, 4, 2).reshape(B, T, N, 1)
+        if not include_position:
+            pos_flat = torch.zeros_like(pos_flat)
         tokens = torch.cat([normalized_proto_flat, pos_flat, act_flat], dim=-1)
         patch_index = torch.arange(H * W, device=device).repeat_interleave(K)
         concept_index = torch.arange(K, device=device).repeat(H * W) + concept_id_offset
@@ -3075,6 +3641,7 @@ class DecoderBlock(nn.Module):
         candidate_valid: torch.Tensor,
         x_coords: torch.Tensor,
         y_coords: torch.Tensor,
+        source: Optional[str] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Low-rank factorized antisymmetric concept-patch comparison with spatial kernel."""
         if candidate_valid.dim() == 2:
@@ -3082,8 +3649,10 @@ class DecoderBlock(nn.Module):
         else:
             valid = candidate_valid.to(dtype=tokens.dtype)
         weights = activations.clamp_min(0.0) * valid
-        q = self.factor_query(tokens)
-        k = self.factor_key(tokens)
+        factor_query = self.factor_query if source is None else self.source_factor_query[source]
+        factor_key = self.factor_key if source is None else self.source_factor_key[source]
+        q = factor_query(tokens)
+        k = factor_key(tokens)
         eta, _ = self._build_spatial_factors(
             x_coords, y_coords, dtype=tokens.dtype, device=tokens.device
         )
@@ -3162,10 +3731,177 @@ class DecoderBlock(nn.Module):
             "validity_mask": torch.cat([visual["validity_mask"], valid], -1),
         }
 
+    def _temporal_modality(self, temporal, H, W):
+        """Temporal slots on their own (no cross-source content in the tokens)."""
+        if temporal is None:
+            raise ValueError(
+                "The temporal gate source requires the stage-4 temporal assignments."
+            )
+        active = temporal["active_temporal_prototypes"]
+        valid = temporal["temporal_validity_mask"]
+        weights = temporal["temporal_topk_weights"]
+        hs, ws = active.shape[2:4]
+        rows = torch.arange(H, device=active.device) * hs // H
+        cols = torch.arange(W, device=active.device) * ws // W
+        active = active.index_select(2, rows).index_select(3, cols)
+        valid = valid.index_select(2, rows).index_select(3, cols)
+        weights = weights.index_select(2, rows).index_select(3, cols)
+        projected = F.normalize(self.temporal_proto_proj(active), dim=-1)
+        projected = projected * valid[..., None]
+        return {
+            "projected_prototypes": projected,
+            "activations": (weights * valid).permute(0, 1, 4, 2, 3).contiguous(),
+            "validity_mask": valid,
+        }
+
+    @staticmethod
+    def _source_summary(modality):
+        """Activation-weighted sum of a patch's prototype embeddings [B,T,H,W,E].
+
+        Not divided by total activation, so it also carries how strongly the
+        slots fire. Built from prototype activations only, never backbone features."""
+        activations = modality["activations"].permute(0, 1, 3, 4, 2)
+        activations = activations * modality["validity_mask"].to(activations.dtype)
+        prototypes = F.normalize(
+            modality["projected_prototypes"], dim=-1, eps=_PRIORITY_EPS
+        )
+        return (prototypes * activations[..., None].to(prototypes.dtype)).sum(-2)
+
+    def _position_prior_logits_map(self, H: int, W: int) -> torch.Tensor:
+        prior = self.position_prior
+        if tuple(prior.shape) != (H, W):
+            prior = F.interpolate(
+                prior[None, None], size=(H, W), mode="bilinear", align_corners=False
+            )[0, 0]
+        return prior.float()
+
+    def _source_weighted_priority(self, visual_out, temporal_out):
+        """Gate = sum over sources of weight_s(patch) * map_s(patch), mean 1.
+
+        Sources: visual slots, temporal slots, learned position prior. Each map_s is
+        a spatial distribution (sums to 1 over patches). Weights are a per-patch
+        softmax over the available sources. Ablated sources and, in training, a
+        randomly dropped position source are removed before the softmax."""
+        proto_sources = {"visual": visual_out}
+        if self.temporal_proto_proj is not None:
+            h0, w0 = visual_out["projected_prototypes"].shape[2:4]
+            proto_sources["temporal"] = self._temporal_modality(temporal_out, h0, w0)
+        per = {
+            name: self._prioritize_concept_patch_activations(
+                [modality], source=name, include_position=False
+            )
+            for name, modality in proto_sources.items()
+        }
+        B, T, H, W = per["visual"]["patch_priority_distribution"].shape
+        device = per["visual"]["patch_priority_distribution"].device
+        weight_dtype = self.source_weight_mlp[0].weight.dtype
+        names = ("visual", "temporal", "position")
+        zeros_embed = torch.zeros(
+            B, T, H, W, self.mask_embed_dim, device=device, dtype=weight_dtype
+        )
+        zeros_map = torch.zeros(B, T, H, W, device=device, dtype=torch.float32)
+        summaries: List[torch.Tensor] = []
+        maps: List[torch.Tensor] = []
+        for name in names[:2]:
+            if name in proto_sources:
+                summaries.append(
+                    self._source_summary(proto_sources[name]).to(weight_dtype)
+                )
+                maps.append(per[name]["patch_priority_distribution"].float())
+            else:
+                summaries.append(zeros_embed)
+                maps.append(zeros_map)
+        position_map = None
+        if self.enable_position_source:
+            logits = self._position_prior_logits_map(H, W)
+            position_map = torch.softmax(logits.reshape(-1), dim=0).view(1, 1, H, W)
+            standardized = (logits - logits.mean()) / logits.std(unbiased=False).clamp_min(
+                1e-06
+            )
+            summaries.append(
+                self.position_summary_proj(
+                    standardized.view(1, 1, H, W, 1).to(weight_dtype)
+                ).expand(B, T, H, W, -1)
+            )
+            maps.append(position_map.expand(B, T, H, W))
+        else:
+            summaries.append(zeros_embed)
+            maps.append(zeros_map)
+        available = [True, "temporal" in proto_sources, self.enable_position_source]
+        for index, name in enumerate(names):
+            if name in self.ablated_sources:
+                available[index] = False
+        keep = (
+            torch.tensor(available, device=device)
+            .view(1, 1, 1, 1, 3)
+            .expand(B, T, H, W, 3)
+            .clone()
+        )
+        if self.training and self.enable_position_source and self.position_source_dropout > 0:
+            dropped = torch.rand(B, 1, 1, 1, device=device) < self.position_source_dropout
+            keep[..., 2] = keep[..., 2] & ~dropped
+        if not bool(keep.any(dim=-1).all().item()):
+            raise ValueError("Every patch needs at least one available gate source.")
+        source_logits = self.source_weight_mlp(torch.cat(summaries, dim=-1)).float()
+        source_weights = torch.softmax(
+            source_logits.masked_fill(~keep, float("-inf")), dim=-1
+        )
+        source_maps = torch.stack(maps, dim=-1)
+        contributions = source_weights * source_maps
+        raw = contributions.sum(dim=-1)
+        total = raw.sum(dim=(-2, -1), keepdim=True).clamp_min(_PRIORITY_EPS)
+        distribution = raw / total
+        gate = distribution * float(H * W)
+        shares = contributions / total.unsqueeze(-1)
+        priorities, validity, unary_scores, contexts, activations = [], [], [], [], []
+        for index, name in enumerate(names[:2]):
+            if name not in proto_sources:
+                continue
+            scale = source_weights[..., index].unsqueeze(2) / total.unsqueeze(2)
+            priorities.append(per[name]["concept_priorities"] * scale)
+            validity.append(per[name]["concept_validity"])
+            unary_scores.append(per[name]["unary_scores"])
+            activations.append(proto_sources[name]["activations"])
+            if "pairwise_context" in per[name]:
+                contexts.append(per[name]["pairwise_context"])
+        result: Dict[str, Any] = {
+            "priority_mask": gate.unsqueeze(1),
+            "patch_priority_gate": gate,
+            "patch_priority_distribution": distribution,
+            "patch_priority_map": distribution,
+            "concept_priorities": torch.cat(priorities, dim=2),
+            "concept_validity": torch.cat(validity, dim=-1),
+            "unary_scores": torch.cat(unary_scores, dim=2),
+            "priority_mode": self.priority_mode,
+            "pairwise_context_used": self.priority_mode == "pairwise",
+            "source_names": names,
+            "source_available": torch.tensor(available, device=device),
+            "source_weights": source_weights.permute(0, 1, 4, 2, 3).contiguous(),
+            "source_maps": source_maps.permute(0, 1, 4, 2, 3).contiguous(),
+            # Gate units: the three sources add up to the gate at every patch.
+            "source_contributions": (shares * float(H * W))
+            .permute(0, 1, 4, 2, 3)
+            .contiguous(),
+        }
+        if contexts:
+            result["pairwise_context"] = torch.cat(contexts, dim=2)
+        if per["visual"].get("factorized_comparison_stats") is not None:
+            result["factorized_comparison_stats"] = per["visual"][
+                "factorized_comparison_stats"
+            ]
+        if position_map is not None:
+            result["position_prior_map"] = position_map[0, 0].detach()
+        return result, {"activations": torch.cat(activations, dim=2)}
+
     def _prioritize_concept_patch_activations(
-        self, modality_outs: List[Dict[str, torch.Tensor]]
+        self,
+        modality_outs: List[Dict[str, torch.Tensor]],
+        source: Optional[str] = None,
+        include_position: bool = True,
     ) -> Dict[str, torch.Tensor]:
-        """Score valid activations from prototype, position, and strength tokens."""
+        """Score valid activations from prototype, position, and strength tokens.
+
+        source selects that source's own score heads (source-weighted gate)."""
         if not modality_outs:
             raise ValueError("at least one concept modality is required")
         token_parts: List[Dict[str, torch.Tensor]] = []
@@ -3178,6 +3914,7 @@ class DecoderBlock(nn.Module):
                 modality["projected_prototypes"],
                 modality["activations"],
                 concept_id_offset=concept_offset,
+                include_position=include_position,
             )
             token_parts.append(part)
             activation_maps.append(modality["activations"])
@@ -3201,14 +3938,17 @@ class DecoderBlock(nn.Module):
                 )
         validity = torch.cat(validity_parts, dim=2)
         candidate_valid = validity
-        unary = self.unary_priority_mlp(tokens).squeeze(-1)
+        unary_head = (
+            self.unary_priority_mlp if source is None else self.source_unary_mlps[source]
+        )
+        unary = unary_head(tokens).squeeze(-1)
         if self.priority_mode == "unary_mask":
             scores = unary
             context = None
             factorized_stats = None
         else:
             context, factorized_stats = self._factorized_pairwise_context(
-                tokens, activations, candidate_valid, x_coords, y_coords
+                tokens, activations, candidate_valid, x_coords, y_coords, source=source
             )
             scores = unary + self.pairwise_strength * context
         priority_logits = scores / self.priority_temperature + torch.log(
@@ -3286,23 +4026,25 @@ class DecoderBlock(nn.Module):
         gamma = 1.0 + 0.1 * torch.tanh(gamma)
         beta = 0.1 * beta
         film_features = feature_proj * gamma + beta
-        prev_up = None
-        if prev_decoder is not None:
-            prev_up = self.prev_upsample(
-                prev_decoder, target_thw=feature_proj.shape[-3:]
-            )
-            prev_up = self.prev_proj(prev_up)
-        if self.include_backbone_in_fusion:
-            fused = film_features
-            if prev_up is not None:
-                fused = fused + self.prev_scale * prev_up
-        else:
-            if prev_up is None:
-                raise ValueError(
-                    "A decoder stage without backbone fusion requires a previous stage"
+        decoded = None
+        if not self.seed_from_mask:
+            prev_up = None
+            if prev_decoder is not None:
+                prev_up = self.prev_upsample(
+                    prev_decoder, target_thw=feature_proj.shape[-3:]
                 )
-            fused = self.prev_scale * prev_up
-        decoded = self.refine2(self.refine1(fused))
+                prev_up = self.prev_proj(prev_up)
+            if self.include_backbone_in_fusion:
+                fused = film_features
+                if prev_up is not None:
+                    fused = fused + self.prev_scale * prev_up
+            else:
+                if prev_up is None:
+                    raise ValueError(
+                        "A decoder stage without backbone fusion requires a previous stage"
+                    )
+                fused = self.prev_scale * prev_up
+            decoded = self.refine2(self.refine1(fused))
         mask_outputs: Dict[str, Any] = {}
         if self.priority_mode in ("pairwise", "unary_mask"):
             self._assert_required_visual_prototypes(visual_validity_mask)
@@ -3312,15 +4054,31 @@ class DecoderBlock(nn.Module):
                 visual_validity_mask,
                 concept_out,
             )
-            token_modality = (
-                self._joint_temporal_modality(
+            if self.source_weighted_gate:
+                priority_out, token_modality = self._source_weighted_priority(
                     visual_out, (concept_out or {}).get("temporal_out")
                 )
-                if self.temporal_proto_proj is not None
-                else visual_out
-            )
-            priority_out = self._prioritize_concept_patch_activations([token_modality])
+            else:
+                token_modality = (
+                    self._joint_temporal_modality(
+                        visual_out, (concept_out or {}).get("temporal_out")
+                    )
+                    if self.temporal_proto_proj is not None
+                    else visual_out
+                )
+                priority_out = self._prioritize_concept_patch_activations(
+                    [token_modality]
+                )
             priority_mask_last = priority_out["priority_mask"]
+            if self.seed_from_mask:
+                # Content comes only from this stage's own gate map (per-source
+                # shares when the gate is source weighted).
+                seed_input = (
+                    priority_out["source_contributions"].permute(0, 2, 1, 3, 4)
+                    if self.source_weighted_gate
+                    else priority_mask_last
+                )
+                decoded = self.refine2(self.refine1(self.mask_seed(seed_input)))
             expected_mask_shape = (
                 decoded.shape[0],
                 1,
@@ -3419,6 +4177,15 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         fine_unary_mask_strength: float = 1.0,
         stage2_backbone_fusion_enabled: bool = True,
         temporal_concept_dim: Optional[int] = None,
+        strict_gated_decoder: bool = False,
+        mask_only_decoder: bool = False,
+        source_weighted_gate: bool = False,
+        position_prior_stages: Tuple[str, ...] = ("stage4",),
+        position_prior_resolution: Tuple[int, int] = (7, 12),
+        position_prior_init: Optional[torch.Tensor] = None,
+        position_source_dropout: float = 0.1,
+        detach_concept_inputs: bool = False,
+        freeze_prototype_projections: bool = False,
     ):
         super().__init__()
         if output_activation not in ("sigmoid", "none"):
@@ -3431,6 +4198,28 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             raise ValueError(
                 f"fine_unary_mask_strength must be in [0, 1], got {fine_unary_mask_strength}"
             )
+        self.mask_only_decoder = bool(mask_only_decoder)
+        if self.mask_only_decoder:
+            strict_gated_decoder = True
+        self.strict_gated_decoder = bool(strict_gated_decoder)
+        if self.strict_gated_decoder:
+            # Strict mode: every gate is a full gate; passed strengths are overridden.
+            prototype_spatial_mask_strength = 1.0
+            fine_unary_mask_strength = 1.0
+        self.detach_concept_inputs = bool(detach_concept_inputs)
+        if self.detach_concept_inputs and not use_shared_concept_activations:
+            raise ValueError(
+                "detach_decoder_concept_inputs requires use_shared_concept_activations=True: "
+                "decoder-recomputed activations would still be trained by the saliency loss."
+            )
+        self.source_weighted_gate = bool(source_weighted_gate)
+        position_prior_stages = tuple(position_prior_stages)
+        unknown_position_stages = set(position_prior_stages) - set(_STAGE_ORDER)
+        if unknown_position_stages:
+            raise ValueError(
+                f"Unknown position_prior_stages: {sorted(unknown_position_stages)}"
+            )
+        self.position_prior_stages = position_prior_stages
         self.stage_channels = dict(stage_channels)
         self.concept_dim = concept_dim
         self.output_activation = output_activation
@@ -3448,6 +4237,9 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             stage for stage in _UNARY_MASK_STAGES if stage in self.stage_channels
         )
         hidden_channels = max(decoder_channels // 2, 32)
+        first_decode_stage = next(
+            (stage for stage in _STAGE_ORDER if stage in self.stage_channels), None
+        )
 
         def _priority_mode_for_stage(stage: str) -> str:
             if stage in _PAIRWISE_PRIORITY_STAGES:
@@ -3471,10 +4263,22 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                     prototype_spatial_mask_strength=self.prototype_spatial_mask_strength,
                     fine_unary_mask_strength=self.fine_unary_mask_strength,
                     include_backbone_in_fusion=(
-                        True
-                        if stage != "stage2"
-                        else self.stage2_backbone_fusion_enabled
+                        stage == first_decode_stage
+                        if self.strict_gated_decoder
+                        else (
+                            True
+                            if stage != "stage2"
+                            else self.stage2_backbone_fusion_enabled
+                        )
                     ),
+                    seed_from_mask=(
+                        self.mask_only_decoder and stage == first_decode_stage
+                    ),
+                    source_weighted_gate=self.source_weighted_gate,
+                    enable_position_source=(stage in position_prior_stages),
+                    position_prior_resolution=position_prior_resolution,
+                    position_prior_init=position_prior_init,
+                    position_source_dropout=position_source_dropout,
                     temporal_concept_dim=(
                         temporal_concept_dim
                         if stage in _PAIRWISE_PRIORITY_STAGES
@@ -3484,6 +4288,18 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                 for stage, channels in self.stage_channels.items()
             }
         )
+        self.freeze_prototype_projections = bool(freeze_prototype_projections)
+        if self.freeze_prototype_projections:
+            # Orthogonal rows keep cosine geometry as far as the sizes allow.
+            for block in self.fusion_blocks.values():
+                for proj in (block.concept_proto_proj, block.temporal_proto_proj):
+                    if proj is None:
+                        continue
+                    nn.init.orthogonal_(proj.weight)
+                    if proj.bias is not None:
+                        nn.init.zeros_(proj.bias)
+                    for parameter in proj.parameters():
+                        parameter.requires_grad = False
         self.patch_logit_head = nn.Conv2d(decoder_channels, 1, kernel_size=1)
         self.side_feature_heads = nn.ModuleDict(
             {
@@ -3568,6 +4384,11 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             raise ValueError(
                 "No overlapping stages found in concept_outs and features_dict"
             )
+        if self.detach_concept_inputs:
+            concept_outs = {
+                stage: _detached_concept_out(stage_out)
+                for stage, stage_out in concept_outs.items()
+            }
         fusion_blocks = self.fusion_blocks
         side_feature_heads = self.side_feature_heads
         side_patch_heads = self.side_patch_heads
@@ -3604,6 +4425,18 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             {} if return_details else None
         )
         stage_factorized_comparison_stats: Optional[Dict[str, Dict[str, float]]] = (
+            {} if return_details else None
+        )
+        stage_source_weights: Optional[Dict[str, torch.Tensor]] = (
+            {} if return_details else None
+        )
+        stage_source_contributions: Optional[Dict[str, torch.Tensor]] = (
+            {} if return_details else None
+        )
+        stage_source_maps: Optional[Dict[str, torch.Tensor]] = (
+            {} if return_details else None
+        )
+        stage_position_prior_maps: Optional[Dict[str, torch.Tensor]] = (
             {} if return_details else None
         )
         stage_patch_priority_maps: Dict[str, torch.Tensor] = {}
@@ -3643,10 +4476,25 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                 raise ValueError(
                     f"concept_out at {stage} must provide active_visual_prototypes and visual_validity_mask"
                 )
-            decoded, mask_outputs = fusion_blocks[stage](
+            block_features, block_concepts, block_prev = (
                 features_5d,
                 concept_volume,
-                prev_decoder=prev_decoder,
+                prev_decoder,
+            )
+            if self.strict_gated_decoder and (
+                prev_decoder is not None or self.mask_only_decoder
+            ):
+                # Keep only the gated last frame. Ungated earlier frames could carry
+                # features back into it through the temporal convolutions.
+                block_features = features_5d[:, :, -1:]
+                block_concepts = concept_volume[:, :, -1:]
+                block_prev = (
+                    prev_decoder[:, :, -1:] if prev_decoder is not None else None
+                )
+            decoded, mask_outputs = fusion_blocks[stage](
+                block_features,
+                block_concepts,
+                prev_decoder=block_prev,
                 active_visual_prototypes=active_visual_prototypes,
                 visual_validity_mask=visual_validity_mask,
                 concept_out=stage_concept_out,
@@ -3696,6 +4544,15 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                     ].detach()
                 if "unary_scores" in mask_outputs:
                     stage_unary_scores[stage] = mask_outputs["unary_scores"].detach()
+                for key, store in (
+                    ("source_weights", stage_source_weights),
+                    ("source_contributions", stage_source_contributions),
+                    ("source_maps", stage_source_maps),
+                    ("position_prior_map", stage_position_prior_maps),
+                ):
+                    value = mask_outputs.get(key)
+                    if torch.is_tensor(value):
+                        store[stage] = value.detach()
                 if "pairwise_context" in mask_outputs:
                     stage_pairwise_context[stage] = mask_outputs[
                         "pairwise_context"
@@ -3825,6 +4682,10 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             "side_temporal_weights": side_temporal_weights,
             "output_activation": self.output_activation,
             "decoder_temporal_diagnostics": decoder_temporal_diagnostics,
+            "strict_gated_decoder": self.strict_gated_decoder,
+            "mask_only_decoder": self.mask_only_decoder,
+            "source_weighted_gate": self.source_weighted_gate,
+            "gate_source_names": ("visual", "temporal", "position"),
             "stage_patch_priority_maps": stage_patch_priority_maps,
             "stage_patch_priority_distributions": stage_patch_priority_distributions,
             "stage_patch_priority_gates": stage_patch_priority_gates,
@@ -3843,4 +4704,35 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             out["stage_pairwise_context"] = stage_pairwise_context
             out["stage_factorized_comparison_stats"] = stage_factorized_comparison_stats
             out["decoded_stage_volumes"] = decoded_stage_volumes
+            out["stage_source_weights"] = stage_source_weights
+            out["stage_source_contributions"] = stage_source_contributions
+            out["stage_source_maps"] = stage_source_maps
+            out["stage_position_prior_maps"] = stage_position_prior_maps
         return out
+
+
+@contextmanager
+def ablate_gate_sources(model, sources) -> Iterator[None]:
+    """Temporarily remove gate sources and renormalise the rest.
+
+    sources: any of "visual", "temporal", "position". Use for the per-source
+    ablation in explanation reports; run the model inside the with-block."""
+    names = tuple(sources)
+    unknown = set(names) - {"visual", "temporal", "position"}
+    if unknown:
+        raise ValueError(f"Unknown gate sources: {sorted(unknown)}")
+    blocks = [
+        module
+        for module in _unwrap_model(model).modules()
+        if isinstance(module, DecoderBlock) and module.source_weighted_gate
+    ]
+    if not blocks:
+        raise ValueError("The model has no source-weighted gate.")
+    previous = [block.ablated_sources for block in blocks]
+    try:
+        for block in blocks:
+            block.ablated_sources = names
+        yield
+    finally:
+        for block, value in zip(blocks, previous):
+            block.ablated_sources = value

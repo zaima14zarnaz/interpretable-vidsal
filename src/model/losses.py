@@ -5,7 +5,7 @@ Reconstruction, diversity, entropy, usage, saliency alignment, appearance costs,
 and the exact weighted total preserve the supplied implementation.
 """
 
-from __future__ import annotations
+from __future__ import annotations 
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import math
 import torch
@@ -594,6 +594,8 @@ class VisualConceptLossMixin:
                 "loss_visual_assignment_usage": loss_usage,
                 "loss_visual_saliency_align": loss_visual_saliency_align,
                 "loss_visual_appearance": loss_appearance,
+                "loss_visual_appearance_weighted": w["visual_appearance"]
+                * loss_appearance,
                 "loss_visual_appearance_rgb": appearance["rgb"],
                 "loss_visual_appearance_structure": appearance["structure"],
                 "loss_visual_feature": appearance["feature"],
@@ -1563,8 +1565,17 @@ def _aggregate_concept_losses(
     return totals
 
 
+_STAGE4_ONLY_TERMS = {
+    "appearance": "loss_visual_appearance_weighted",
+    "anchor": "loss_visual_anchor_weighted",
+    "temporal": "loss_total_temporal",
+}
+
+
 def _aggregate_concept_total_loss(
-    concept_out: Any, reference: torch.Tensor
+    concept_out: Any,
+    reference: torch.Tensor,
+    undilute: Tuple[str, ...] = (),
 ) -> torch.Tensor:
     """Average per-stage ``loss_total_concept`` into the optimizer concept term.
 
@@ -1590,16 +1601,29 @@ def _aggregate_concept_total_loss(
     if not isinstance(concept_out, dict) or not concept_out:
         return zero
 
+    unknown = set(undilute) - set(_STAGE4_ONLY_TERMS)
+    if unknown:
+        raise ValueError(f"Unknown undilute terms: {sorted(unknown)}")
     stage_losses: list[torch.Tensor] = []
+    exclusive: list[torch.Tensor] = []
     for _, stage_out in _iter_stage_concept_outputs(concept_out):
         losses = stage_out.get("losses", {}) if isinstance(stage_out, dict) else {}
         loss_total = losses.get("loss_total_concept")
         if torch.is_tensor(loss_total):
             stage_losses.append(loss_total)
+            for name in undilute:
+                term = losses.get(_STAGE4_ONLY_TERMS[name])
+                if torch.is_tensor(term):
+                    exclusive.append(term)
 
     if not stage_losses:
         return zero
-    return torch.stack(stage_losses).mean()
+    total = torch.stack(stage_losses).mean()
+    if exclusive:
+        # The mean divided each stage4-only term by N; add back the other (N-1)/N.
+        n = len(stage_losses)
+        total = total + torch.stack(exclusive).sum() * (1.0 - 1.0 / n)
+    return total
 
 
 def _visual_loss_reference(model_out: Dict[str, Any]) -> torch.Tensor:
@@ -2086,6 +2110,8 @@ def compute_total_loss(
     side_stage_weights: Optional[Dict[str, float]] = None,
     priority_map_loss_weight: float = 0.05,
     priority_loss_weight: Optional[float] = None,
+    lambda_projection_isometry: float = 0.0,
+    undilute_stage4_terms: Tuple[str, ...] = ("appearance", "anchor"),
 ) -> Dict[str, Union[torch.Tensor, None]]:
     """
     Total training loss for ExplainableVidSalModel (return_details=True).
@@ -2220,7 +2246,11 @@ def compute_total_loss(
     loss_priority_map = priority_out["loss_priority_map"]
     loss_priority_map_weighted = priority_map_loss_weight * loss_priority_map
 
-    loss_total_concept = _aggregate_concept_total_loss(concept_out, ref)
+    loss_total_concept = _aggregate_concept_total_loss(
+        concept_out, ref, undilute=tuple(undilute_stage4_terms)
+    )
+    isometry = model_out.get("projection_isometry_loss")
+    loss_projection_isometry = isometry if torch.is_tensor(isometry) else zero
 
     loss_total = (
         lambda_fid * loss_fid
@@ -2240,6 +2270,7 @@ def compute_total_loss(
         + loss_decoder_side_aux
         + loss_total_concept
         + loss_priority_map_weighted
+        + lambda_projection_isometry * loss_projection_isometry
     )
 
     result = {
@@ -2266,6 +2297,7 @@ def compute_total_loss(
         "loss_temporal_attention_entropy": loss_temporal_attention_entropy,
         "loss_total_concept": loss_total_concept,
         "loss_decoder_side_aux": loss_decoder_side_aux,
+        "loss_projection_isometry": loss_projection_isometry,
         "loss_priority_map": loss_priority_map,
         "loss_priority_map_weighted": loss_priority_map_weighted,
         "priority_map_loss": loss_priority_map,

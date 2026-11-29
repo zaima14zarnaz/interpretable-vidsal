@@ -101,6 +101,22 @@ BACKBONE_FEATURE_CACHE_STORAGE_DTYPE = "float16"
 VISUAL_CLUSTER_DIR = DEFAULT_PATCH_CLUSTER_DIR
 VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE = 0  # 0 = all fixed reference members
 VISUAL_CLUSTER_SEED = 42
+
+# Stage4 visual prototype bank <-> fixed cluster bank coupling.
+# Init: prototype j <- encoded cluster-j reference patches, then a short CE warm-start of
+# the visual encoder (patch -> cluster id). Runs once, only for --phase initial.
+VISUAL_INIT_FROM_BANK = True
+VISUAL_INIT_POOL_PER_CLUSTER = 128
+VISUAL_INIT_MODE = "embedding_mean"  # or "feature_mean"
+VISUAL_INIT_WARMSTART_STEPS = 300
+VISUAL_INIT_WARMSTART_BATCH_SIZE = 2048
+VISUAL_INIT_WARMSTART_LR = 1e-3
+# Anchors during training: replay CE (reference patch -> own cluster's prototype) and an
+# L2 pull of prototype j toward the encoded mean of cluster j. 0 disables.
+VISUAL_ANCHOR_WEIGHT = 0.1
+VISUAL_ANCHOR_PROTO_WEIGHT = 0.1
+VISUAL_ANCHOR_POOL_PER_CLUSTER = 32
+VISUAL_ANCHOR_BATCH_SIZE = 512
 LR = 5e-5
 FINETUNE_LR = 5e-5
 WEIGHT_DECAY = 1e-4
@@ -141,7 +157,7 @@ TEMPORAL_LOSS_WEIGHTS = {
     "temporal_div": 1.0,
     "temporal_optical_flow": 1.0,
 }
-MODEL_TOP_K = 1  # Shared by train/eval; recorded in new checkpoints.
+MODEL_TOP_K = 3  # Shared by train/eval; recorded in new checkpoints.
 
 # Last-slice residual priority masking at stages3/4:
 # guided_last = base_last * ((1 - strength) + strength * priority_mask)
@@ -234,6 +250,8 @@ def get_model_kwargs(
     visual_cluster_dir: Optional[str] = None,
     visual_cluster_max_patches_per_prototype: Optional[int] = None,
     visual_cluster_seed: Optional[int] = None,
+    visual_anchor_weight: Optional[float] = None,
+    visual_anchor_proto_weight: Optional[float] = None,
     temporal_concepts_on: bool = TEMPORAL_CONCEPTS_ON,
     temporal_cache_dir: Optional[str] = None,
     temporal_cluster_dir: Optional[str] = None,
@@ -299,6 +317,18 @@ def get_model_kwargs(
         "visual_cluster_seed": (
             VISUAL_CLUSTER_SEED if visual_cluster_seed is None else visual_cluster_seed
         ),
+        "visual_anchor_weight": (
+            VISUAL_ANCHOR_WEIGHT
+            if visual_anchor_weight is None
+            else visual_anchor_weight
+        ),
+        "visual_anchor_proto_weight": (
+            VISUAL_ANCHOR_PROTO_WEIGHT
+            if visual_anchor_proto_weight is None
+            else visual_anchor_proto_weight
+        ),
+        "visual_anchor_pool_per_cluster": VISUAL_ANCHOR_POOL_PER_CLUSTER,
+        "visual_anchor_batch_size": VISUAL_ANCHOR_BATCH_SIZE,
     }
 
 
@@ -966,6 +996,39 @@ def _parse_args() -> argparse.Namespace:
             f"Default: {VISUAL_CLUSTER_SEED}."
         ),
     )
+    parser.add_argument(
+        "--init-prototypes-from-bank",
+        action=argparse.BooleanOptionalAction,
+        default=VISUAL_INIT_FROM_BANK,
+        help=(
+            "Initialize stage4 visual prototypes from the fixed cluster bank and "
+            "warm-start the visual encoder. Only applied for --phase initial."
+        ),
+    )
+    parser.add_argument(
+        "--visual-init-warmstart-steps",
+        type=int,
+        default=VISUAL_INIT_WARMSTART_STEPS,
+        help=f"Encoder warm-start steps. Default: {VISUAL_INIT_WARMSTART_STEPS}.",
+    )
+    parser.add_argument(
+        "--visual-anchor-weight",
+        type=float,
+        default=VISUAL_ANCHOR_WEIGHT,
+        help=(
+            "Weight of the replay cross-entropy anchor (reference patch -> own "
+            f"cluster prototype). 0 disables. Default: {VISUAL_ANCHOR_WEIGHT}."
+        ),
+    )
+    parser.add_argument(
+        "--visual-anchor-proto-weight",
+        type=float,
+        default=VISUAL_ANCHOR_PROTO_WEIGHT,
+        help=(
+            "Weight of the L2 pull of prototype j toward the encoded mean of "
+            f"cluster j. 0 disables. Default: {VISUAL_ANCHOR_PROTO_WEIGHT}."
+        ),
+    )
     parser.add_argument("--window-len", type=int, default=WINDOW_LEN)
     parser.add_argument(
         "--temporal-concepts",
@@ -1015,6 +1078,12 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--visual-cluster-max-patches-per-prototype must be >= 0.")
     if args.visual_cluster_seed < 0:
         parser.error("--visual-cluster-seed must be >= 0.")
+    if args.visual_init_warmstart_steps < 0:
+        parser.error("--visual-init-warmstart-steps must be >= 0.")
+    for name in ("visual_anchor_weight", "visual_anchor_proto_weight"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative.")
     if (
         args.window_len < 1
         or args.temporal_expected_clusters < 1
@@ -1635,6 +1704,22 @@ def _print_patch_priority_diagnostics(model_out: dict) -> None:
         )
 
 
+def _print_visual_anchor_debug(model_out: dict) -> None:
+    """Print the stage4 cluster-label anchor losses (detached scalars)."""
+    concept_out = model_out.get("concept_out")
+    stage_out = concept_out.get("stage4") if isinstance(concept_out, dict) else None
+    losses = stage_out.get("losses") if isinstance(stage_out, dict) else None
+    if not isinstance(losses, dict) or "loss_visual_anchor_weighted" not in losses:
+        return
+    print(
+        "DEBUG visual anchor [stage4] | "
+        f"cls={_detached_diag_scalar(losses.get('loss_visual_anchor_cls')):.4f} | "
+        f"proto={_detached_diag_scalar(losses.get('loss_visual_anchor_proto')):.4f} | "
+        f"weighted={_detached_diag_scalar(losses.get('loss_visual_anchor_weighted')):.4f}",
+        flush=True,
+    )
+
+
 def _print_visual_concept_usage_debug(model_out: dict, top_n: int = 10) -> None:
     concept_out = model_out.get("concept_out")
     if not isinstance(concept_out, dict):
@@ -2024,6 +2109,7 @@ def train_one_epoch(
                 _print_decoder_priority_debug(model, model_out)
                 _print_patch_priority_diagnostics(model_out)
                 _print_visual_concept_usage_debug(model_out)
+                _print_visual_anchor_debug(model_out)
 
             if batch_idx % MAP_SAVE_INTERVAL == 0:
                 save_batch_maps(
@@ -2352,6 +2438,13 @@ def main() -> None:
         f"from epoch {INTERPRETABILITY_LOSS_WARMUP_EPOCHS + 1}: restore LOSS_LAMBDA values"
     )
     print(
+        "Stage4 prototype-bank coupling | "
+        f"init_from_bank={args.init_prototypes_from_bank and args.phase == 'initial'} | "
+        f"anchor_cls_weight={args.visual_anchor_weight} | "
+        f"anchor_proto_weight={args.visual_anchor_proto_weight}",
+        flush=True,
+    )
+    print(
         "Stage4 fixed patch clusters | "
         f"dir={args.visual_cluster_dir} | "
         f"max_patches_per_prototype={args.visual_cluster_max_patches_per_prototype} | "
@@ -2376,6 +2469,8 @@ def main() -> None:
         visual_cluster_dir=args.visual_cluster_dir,
         visual_cluster_max_patches_per_prototype=args.visual_cluster_max_patches_per_prototype,
         visual_cluster_seed=args.visual_cluster_seed,
+        visual_anchor_weight=args.visual_anchor_weight,
+        visual_anchor_proto_weight=args.visual_anchor_proto_weight,
         temporal_concepts_on=args.temporal_concepts,
         temporal_cache_dir=args.temporal_cache_dir,
         temporal_cluster_dir=args.temporal_cluster_dir,
@@ -2470,6 +2565,25 @@ def main() -> None:
             # Bank already loaded from disk; re-confirm after weight restore.
             _verify_stage4_patch_cluster_bank(model)
     else:
+        if args.init_prototypes_from_bank:
+            # Fresh run only: a checkpoint's learned prototypes must never be overwritten.
+            init_report = model.initialize_visual_prototypes_from_bank(
+                directory=args.visual_cluster_dir,
+                pool_per_cluster=VISUAL_INIT_POOL_PER_CLUSTER,
+                init=VISUAL_INIT_MODE,
+                warmstart_steps=args.visual_init_warmstart_steps,
+                warmstart_batch_size=VISUAL_INIT_WARMSTART_BATCH_SIZE,
+                warmstart_lr=VISUAL_INIT_WARMSTART_LR,
+                seed=SEED,
+            )
+            for stage_name, report in init_report.items():
+                print(
+                    f"Visual prototype bank init [{stage_name}] | "
+                    f"mode={report['init']} | pool={report['pool_patches']} | "
+                    f"warmstart_steps={report['warmstart_steps']} | "
+                    f"before={report['before']} | after={report['after']}",
+                    flush=True,
+                )
         with torch.no_grad():
             _init_saliency_head_prior_bias(model)
 

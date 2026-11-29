@@ -44,6 +44,11 @@ reported, never recomputed. Keep original RGB frames and recorded flow caches
 accessible; --image-root OLD_ROOT=NEW_ROOT remaps moved paths, and
 --flow-cache-dir overrides the exact flow namespace directory.
 
+Banks with viewer_examples_only display only their prepared medoid/nearest
+examples. Cluster membership counts still describe the full bank. A matching
+bank-local viewer_flow/ archive is located automatically after moving or
+renaming a bank, including older manifests with stale absolute cache paths.
+
 Supports fixed_stage4_temporal_clusters_v2_flow_only and legacy v1 banks.
 Legacy assignments may also depend on feature changes that this flow display
 does not explain. The server binds only to 127.0.0.1. For remote use:
@@ -796,6 +801,16 @@ class ClusterStore:
         self.image_root_options = tuple(image_roots)
         self.v2 = self.manifest["format_version"].endswith("v2_flow_only")
         self.desc = self.manifest["descriptor"]
+        self.examples_only = bool(self.manifest.get("viewer_examples_only", False))
+        if self.examples_only:
+            with closing(readonly(self.db_path)) as con:
+                table = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='viewer_examples'").fetchone()
+            if (not table or self.manifest.get("viewer_examples_per_cluster") == 0
+                    or self.manifest.get("viewer_cache", {}).get("status") == "disabled"):
+                raise ValueError(
+                    "Viewer examples have not been prepared. Run form_temporal_clusters.py "
+                    "with --prepare-viewer-only --viewer-examples 12 for this bank."
+                )
         self.gaps = sorted(
             set(
                 int(g)
@@ -813,15 +828,7 @@ class ClusterStore:
             self.image_roots.append((Path(old).expanduser(), Path(new).expanduser()))
         self.image_roots.sort(key=lambda p: len(str(p[0])), reverse=True)
         recorded_cache = self.manifest.get("flow_cache_directory")
-        if flow_cache_dir is None and not recorded_cache:
-            raise ValueError(
-                "No flow cache location recorded; supply --flow-cache-dir with the namespace directory."
-            )
-        self.flow_cache = (
-            Path(flow_cache_dir).expanduser().resolve()
-            if flow_cache_dir
-            else self.remap(recorded_cache)
-        )
+        self.flow_cache = self.resolve_flow_cache(flow_cache_dir, recorded_cache)
         scale = float(
             self.manifest.get("normalization", {}).get("flow_magnitude_scale", 1)
         )
@@ -856,6 +863,37 @@ class ClusterStore:
             int(c["prototype_id"]): c for c in self.manifest.get("clusters", [])
         }
 
+    def resolve_flow_cache(self, override, recorded):
+        """Prefer the matching self-contained subset; respect explicit overrides."""
+        expected = self.manifest.get("flow_provenance", {})
+        namespace = self.manifest.get("flow_cache_namespace", "")
+        schema = expected.get("schema")
+        local = None
+        if (self.v2 and schema and Path(schema).name == schema
+                and len(namespace) == 64 and all(c in "0123456789abcdef" for c in namespace)):
+            local = self.directory / "viewer_flow" / schema / namespace
+
+        if override is not None:
+            selected = Path(override).expanduser().resolve()
+        elif local is not None and local.is_dir():
+            selected = local
+        elif recorded:
+            selected = Path(recorded).expanduser()
+            if not selected.is_absolute():
+                selected = self.directory / selected
+            selected = self.remap(selected)
+        elif local is not None:
+            selected = local
+        else:
+            raise ValueError("No flow cache location recorded; supply --flow-cache-dir with the namespace directory.")
+
+        if self.v2 and selected.is_dir():
+            path = selected / "manifest.json"
+            if not path.is_file() or json.loads(path.read_text()) != expected:
+                raise ValueError(f"Flow cache configuration differs from this bank: {selected}. "
+                                 "Use the matching namespace; flow is not recomputed.")
+        return selected
+
     def remap(self, path):
         path = Path(path).expanduser()
         for old, new in self.image_roots:
@@ -882,6 +920,9 @@ class ClusterStore:
                 "Invalid pagination/order (limit 1..200; distance or node)."
             )
         with closing(readonly(self.db_path)) as con:
+            where = "p.prototype_id=?"
+            if self.examples_only:
+                where += " AND EXISTS (SELECT 1 FROM viewer_examples e WHERE e.node_id=p.node_id)"
             summary = con.execute(
                 "SELECT * FROM prototypes WHERE id=?", (prototype,)
             ).fetchone()
@@ -908,7 +949,7 @@ class ClusterStore:
                 rank_params = [summary["medoid_node_id"]] if order == "distance" else []
                 cte = f"""WITH candidates AS (SELECT p.*,f.video,f.target_name,f.window_start,f.target_index,
                     ROW_NUMBER() OVER (PARTITION BY f.dataset,f.video ORDER BY {ranking}) AS rn
-                    FROM patches p JOIN frames f ON f.id=p.frame_id WHERE p.prototype_id=?)"""
+                    FROM patches p JOIN frames f ON f.id=p.frame_id WHERE {where})"""
                 sort_outer = (
                     "CASE WHEN node_id=? THEN 0 ELSE 1 END,distance,node_id"
                     if order == "distance"
@@ -924,17 +965,20 @@ class ClusterStore:
                     rank_params + [prototype] + tail,
                 ).fetchall()
                 total = con.execute(
-                    "SELECT COUNT(DISTINCT f.video) FROM patches p JOIN frames f ON f.id=p.frame_id WHERE p.prototype_id=?",
+                    f"SELECT COUNT(DISTINCT f.video) FROM patches p JOIN frames f ON f.id=p.frame_id WHERE {where}",
                     (prototype,),
                 ).fetchone()[0]
             else:
                 rows = con.execute(
                     f"""SELECT p.*,f.video,f.target_name,f.window_start,f.target_index
                     FROM patches p JOIN frames f ON f.id=p.frame_id
-                    WHERE p.prototype_id=? ORDER BY {sort} LIMIT ? OFFSET ?""",
+                    WHERE {where} ORDER BY {sort} LIMIT ? OFFSET ?""",
                     params,
                 ).fetchall()
-                total = summary["patch_count"]
+                total = (
+                    con.execute(f"SELECT COUNT(*) FROM patches p WHERE {where}", (prototype,)).fetchone()[0]
+                    if self.examples_only else summary["patch_count"]
+                )
         patches = []
         for row in rows:
             p = dict(row)
@@ -981,6 +1025,11 @@ class ClusterStore:
             raise ValueError(f"Gap must be one of {self.gaps}.")
         frame = self.frame(frame_id)
         model = json.loads(frame["global_model_json"])
+        if model.get("viewer_flow_prepared") is False:
+            raise ValueError(
+                f"Frame {frame_id} has no prepared viewer flow. This bank stores dense flow "
+                "only for its selected examples; use the updated viewer gallery."
+            )
         if self.v2:
             models, keys = model["pairs"], model["pair_keys"]
             if len(models) != len(keys):
@@ -1001,7 +1050,8 @@ class ClusterStore:
         path = self.flow_cache / "entries" / key[:2] / (key + suffix)
         if not path.is_file():
             raise FileNotFoundError(
-                "Recorded optical-flow cache entry unavailable. Set --flow-cache-dir to the namespace directory containing manifest.json and entries/. Flow is not recomputed."
+                f"Optical-flow file missing: {path}. Set --flow-cache-dir to the matching "
+                "namespace, or restore/reprepare the selected viewer examples. Flow is not recomputed by the viewer."
             )
         if self.v2:
             with np.load(path, allow_pickle=False) as payload:
@@ -1176,6 +1226,8 @@ class ClusterStore:
             threshold=self.threshold,
             flow_only=self.v2,
             cache_available=self.flow_cache.is_dir(),
+            viewer_examples_only=self.examples_only,
+            viewer_examples_per_cluster=self.manifest.get("viewer_examples_per_cluster"),
             preview_fps=self.clip_options.get("fps", 30),
             slow_motion=self.clip_options.get("slow_motion", 0.25),
             blink_ms=self.blink_ms,
@@ -1224,7 +1276,7 @@ function flowQuery(node){return new URLSearchParams({node,gap:$('gap').value});}
 function motionPair(node){const q=flowQuery(node);return `<div class="motion-pair"><img loading="lazy" src="/local-flow.svg?${q}" alt="Smooth local flow arrows"><img loading="lazy" src="/arrow.svg?${q}" alt="Mean flow direction"></div>`;}
 function compass(node){return `<div class="flow-charts"><img class="compass" loading="lazy" src="/compass.svg?node=${node}" alt="Pooled compass flow magnitudes"><img class="static-bar" loading="lazy" src="/static.svg?node=${node}" alt="Vertical static mass bar"></div>`;}
 function clipHTML(p){const gap=Number($('gap').value),start=p.target_index-gap;return `<div class="clip-widget" data-node="${p.node_id}" data-gap="${gap}" data-start="${start}" data-end="${p.target_index}" data-mode="loop"><div class="clip-stage"><video class="patch-clip" data-src="/clip?${flowQuery(p.node_id)}" controls loop muted playsinline preload="none" aria-label="Slow-motion frames ${start} to ${p.target_index}"></video><div class="endpoint-pair" hidden><img data-endpoint="previous" alt="Previous flow endpoint"><img data-endpoint="target" alt="Target flow endpoint"></div></div><p class="clip-error" hidden></p><div class="clip-tools"><button type="button" data-action="loop" class="active" aria-pressed="true">Slow loop</button><button type="button" data-action="blink" aria-pressed="false">Blink endpoints</button></div><div class="clip-meta">Frames ${start}–${p.target_index} · ${manifest.slow_motion}×</div></div>`;}
-function bindImageErrors(root){root.querySelectorAll('img:not([data-endpoint])').forEach(img=>img.onerror=()=>{img.classList.add('failed');img.alt='Flow image unavailable: check the recorded flow-cache path.';});}
+function bindImageErrors(root){root.querySelectorAll('img:not([data-endpoint])').forEach(img=>img.onerror=async()=>{img.classList.add('failed');let message='Flow image unavailable. Check the viewer terminal for details.';try{const response=await fetch(img.currentSrc||img.src,{cache:'no-store'});if(!response.ok){const data=await response.json();if(data.error)message='Flow unavailable: '+data.error;}}catch(e){}img.alt=message;img.title=message;});}
 function play(video){video.muted=true;const pending=video.play();if(pending&&pending.catch)pending.catch(()=>{});}
 function loadVideo(video){if(!video.getAttribute('src')){video.src=video.dataset.src;video.load();}}
 function stopBlink(w){if(w._blinkTimer){clearInterval(w._blinkTimer);w._blinkTimer=null;}}
@@ -1242,7 +1294,7 @@ function render(){if(!result)return;releaseVideos($('grid'));const d=result;
 $('grid').innerHTML=d.patches.map((p,i)=>`<article class="card${p.is_medoid?' medoid':''}"><button class="inspect" type="button" data-index="${i}" aria-label="Inspect patch ${p.node_id}">${motionPair(p.node_id)}</button>${clipHTML(p)}<div class="caption"><strong>Patch ${p.node_id} · ${esc(p.role)}</strong><span class="line" title="${esc(p.video+' / '+p.target_name)}">${esc(p.video)} / ${esc(p.target_name)}</span><span class="line">Cell ${p.row},${p.col} · gap ${$('gap').value}</span><span class="line">Distance ${score(p.distance)}</span><span class="line">Valid ${(p.flow_valid_fraction*100).toFixed(0)}% · pooled speed ${Number(p.flow_magnitude/(manifest.flow_only?1:manifest.gaps[0])).toFixed(3)} px/frame</span>${compass(p.node_id)}<div class="chart-label">Pooled across training gaps</div>${p.is_medoid?'<span class="tag">REFERENCE MEDOID</span>':''}<button class="detail-button" type="button" data-index="${i}">Inspect patch</button></div></article>`).join('');
 $('grid').querySelectorAll('[data-index]').forEach(b=>b.onclick=()=>showPatch(d.patches[Number(b.dataset.index)]));bindImageErrors($('grid'));bindVideos($('grid'));$('empty').hidden=d.patches.length>0;updateReference();}
 function showPatch(p){$('detailTitle').textContent=`Patch ${p.node_id} · prototype ${p.prototype_id}`;$('detailMotionPair').innerHTML=motionPair(p.node_id);releaseVideos($('detailClip'));$('detailClip').innerHTML=clipHTML(p);$('detailInfo').textContent=`${p.video} / ${p.target_name} · frames ${p.target_index-Number($('gap').value)}–${p.target_index} · cell ${p.row},${p.col} · distance ${score(p.distance)}. Slow loop shows only the selected flow interval at ${manifest.slow_motion}× speed. Blink endpoints alternates the original endpoint crops every ${manifest.blink_ms} ms. The RGB crop is not camera-stabilized.`;$('detail').showModal();bindImageErrors($('detail'));bindVideos($('detailClip'));}
-async function load(){const id=Number($('prototype').value),request=++requestId;try{if(!Number.isInteger(id)||id<0||id>=manifest.num_prototypes)throw Error(`Prototype must be in 0..${manifest.num_prototypes-1}.`);$('status').className='';$('status').textContent='Loading cluster…';const d=await json('/api/cluster?'+new URLSearchParams({prototype:id,offset,limit:$('limit').value,order:$('order').value,unique:$('unique').checked?'1':'0'}));if(request!==requestId)return;result=d;$('status').textContent=`Prototype ${id} · ${count(d.total)} patches · showing ${d.patches.length?d.offset+1:0}–${d.offset+d.patches.length}`;$('page').textContent=`Page ${Math.floor(d.offset/d.limit)+1} / ${Math.max(1,Math.ceil(d.total/d.limit))}`;$('previous').disabled=d.offset===0;$('next').disabled=d.offset+d.patches.length>=d.total;render();}catch(e){if(request===requestId){$('status').className='error';$('status').textContent=e.message;}}}
+async function load(){const id=Number($('prototype').value),request=++requestId;try{if(!Number.isInteger(id)||id<0||id>=manifest.num_prototypes)throw Error(`Prototype must be in 0..${manifest.num_prototypes-1}.`);$('status').className='';$('status').textContent='Loading cluster…';const d=await json('/api/cluster?'+new URLSearchParams({prototype:id,offset,limit:$('limit').value,order:$('order').value,unique:$('unique').checked?'1':'0'}));if(request!==requestId)return;result=d;$('status').textContent=`Prototype ${id} · ${count(d.total)} ${manifest.viewer_examples_only?"prepared examples":"patches"} · showing ${d.patches.length?d.offset+1:0}–${d.offset+d.patches.length}`;$('page').textContent=`Page ${Math.floor(d.offset/d.limit)+1} / ${Math.max(1,Math.ceil(d.total/d.limit))}`;$('previous').disabled=d.offset===0;$('next').disabled=d.offset+d.patches.length>=d.total;render();}catch(e){if(request===requestId){$('status').className='error';$('status').textContent=e.message;}}}
 $('controls').onsubmit=e=>{e.preventDefault();offset=0;load();};$('unique').onchange=()=>{offset=0;load();};$('gap').onchange=render;$('previous').onclick=()=>{offset=Math.max(0,result.offset-result.limit);load();};$('next').onclick=()=>{offset=result.offset+result.limit;load();};$('close').onclick=()=>$('detail').close();$('detail').addEventListener('close',()=>releaseVideos($('detailClip')));
 $('autoplay').onchange=()=>document.querySelectorAll('.clip-widget').forEach(w=>{const v=w.querySelector('video');if(w.dataset.mode==='loop'){if($('autoplay').checked&&w._inViewport&&!document.hidden){loadVideo(v);play(v);}else v.pause();}});document.addEventListener('visibilitychange',()=>{document.querySelectorAll('.clip-widget').forEach(w=>{if(document.hidden){w.querySelector('video').pause();stopBlink(w);}else if(w._inViewport&&w.dataset.released!=='1')activateWidget(w);});});
 json('/api/manifest').then(d=>{manifest=d;$('prototype').max=d.num_prototypes-1;$('gap').innerHTML=d.gaps.map(g=>`<option value="${g}" ${g===d.default_gap?'selected':''}>${g} frames</option>`).join('');$('scale').textContent=`Shared log-speed scale: 0–${d.scale.toFixed(3)} px/frame. Static threshold: ${d.threshold.toFixed(3)} px/frame.`;$('magnitudeTicks').innerHTML=d.magnitude_ticks.map((x,i)=>`<span>${i===4?'≥':''}${Number(x).toFixed(2)}</span>`).join('');$('playbackInfo').textContent=`Source: ${d.preview_fps} FPS (assumed). Loop: ${d.slow_motion}× speed. Blink: ${d.blink_ms} ms per endpoint. Only the selected flow interval is shown.`;let warnings=[];if(!d.flow_only)warnings.push('Legacy bank: feature changes may also have contributed to clustering.');if(!d.cache_available)warnings.push('Flow cache unavailable. Set --flow-cache-dir to the recorded namespace directory.');if(warnings.length){$('warning').hidden=false;$('warning').textContent=warnings.join(' ');}load();}).catch(e=>{$('status').textContent=e.message;$('status').className='error';});
