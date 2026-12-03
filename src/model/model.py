@@ -28,7 +28,7 @@ gate map. Everything after it is learned upsampling plus the finer gates. The
 backbone still produces the patch features that the prototype activations,
 and therefore the gates, are computed from.
 
-source_weighted_gate=True replaces the single slot softmax with per-source gates.
+source_weighted_gate=True (the default) replaces the single slot softmax with per-source gates.
 Visual and temporal slots are scored separately (own score heads, no absolute
 position in their tokens). An optional learned position prior map (stage 4 by
 default) is a third source. Per-patch source weights come from a softmax over
@@ -37,6 +37,19 @@ backbone features). Gate = sum_s weight_s * map_s, normalised to mean 1, so ever
 patch's gate splits exactly into source shares and then into prototype shares.
 The position source can be dropped at random in training, and any source can be
 removed at test time with ablate_gate_sources(model, names).
+By default the position prior starts from the dataset centre bias
+(position_prior_init="center_bias": mean DHF1K training saliency on the stage-4
+grid, computed once and cached; see compute_center_bias_prior).
+
+Older checkpoints trained with the single slot softmax have no source-gate
+weights. checkpoint_uses_source_weights() / resolve_checkpoint_model_kwargs()
+detect them so they are rebuilt with source_weighted_gate=False; loading one
+into a source-weighted model raises an explicit error instead of failing on
+missing keys. To train a source-weighted model from such a checkpoint, build
+the new model and call model.warm_start_from_checkpoint(path): every tensor
+whose shape still matches is copied, the new gate layers start fresh, and the
+concept modules are frozen by default (unfreeze_concept_modules() for the
+fine-tuning phase). summarize_source_weights() gives per-source means to log.
 
 detach_decoder_concept_inputs=True gives the decoder detached copies of the concept
 modules' outputs (activations, prototypes, concept representation, temporal
@@ -475,10 +488,10 @@ class ExplainableVidSalModel(nn.Module):
         stage2_backbone_fusion_enabled: bool = True,
         strict_gated_decoder: bool = False,
         mask_only_decoder: bool = False,
-        source_weighted_gate: bool = False,
+        source_weighted_gate: bool = True,
         position_prior_stages: Tuple[str, ...] = ("stage4",),
         position_prior_resolution: Tuple[int, int] = (7, 12),
-        position_prior_init: Optional[Any] = None,
+        position_prior_init: Optional[Any] = "center_bias",
         position_source_dropout: float = 0.1,
         detach_decoder_concept_inputs: bool = False,
         freeze_prototype_projections: bool = False,
@@ -608,7 +621,13 @@ class ExplainableVidSalModel(nn.Module):
             source_weighted_gate=source_weighted_gate,
             position_prior_stages=position_prior_stages,
             position_prior_resolution=position_prior_resolution,
-            position_prior_init=_load_position_prior_array(position_prior_init),
+            # Only resolved when the position source exists; a checkpoint's own
+            # position_prior parameter replaces this initial value on load.
+            position_prior_init=(
+                _load_position_prior_array(position_prior_init, position_prior_resolution)
+                if source_weighted_gate and position_prior_stages
+                else None
+            ),
             position_source_dropout=position_source_dropout,
             detach_concept_inputs=detach_decoder_concept_inputs,
             freeze_prototype_projections=freeze_prototype_projections,
@@ -617,6 +636,9 @@ class ExplainableVidSalModel(nn.Module):
             ),
         )
         self.compute_projection_isometry = bool(compute_projection_isometry)
+        self.source_weighted_gate = bool(source_weighted_gate)
+        self._concepts_frozen = False
+        self._partial_state_load = False
         if freeze_backbone:
             self.freeze_backbone()
         self._backbone_device: Optional[torch.device] = None
@@ -638,6 +660,23 @@ class ExplainableVidSalModel(nn.Module):
         for key in list(state_dict):
             if key.startswith(removed_prefix):
                 del state_dict[key]
+        if (
+            self.source_weighted_gate
+            and not self._partial_state_load
+            and any(".source_weight_mlp." in key for key in self.state_dict(prefix=prefix))
+            and not any(
+                key.startswith(prefix) and ".source_weight_mlp." in key
+                for key in state_dict
+            )
+        ):
+            raise RuntimeError(
+                "This checkpoint was trained without source-weighted gates "
+                "(no source_weight_mlp weights). Rebuild the model with "
+                "source_weighted_gate=False to evaluate it (see "
+                "resolve_checkpoint_model_kwargs), or call "
+                "model.warm_start_from_checkpoint(path) to train a source-weighted "
+                "model from it."
+            )
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -821,7 +860,10 @@ class ExplainableVidSalModel(nn.Module):
         self._backbone_frozen = False
 
     def get_trainable_parameters(self) -> List[nn.Parameter]:
-        """Parameters for the optimizer (concept + saliency, optionally backbone)."""
+        """Parameters for the optimizer (concept + saliency, optionally backbone).
+
+        Frozen parameters (requires_grad=False, e.g. after freeze_concept_modules)
+        are left out."""
         params: List[nn.Parameter] = []
         params.extend(self.concept_creations.parameters())
         if self.temporal_concept_creation is not None:
@@ -829,7 +871,101 @@ class ExplainableVidSalModel(nn.Module):
         params.extend(self.saliency_prediction.parameters())
         if not self._backbone_frozen:
             params.extend(self.backbone.parameters())
-        return params
+        return [p for p in params if p.requires_grad]
+
+    def _concept_module_list(self) -> List[nn.Module]:
+        modules: List[nn.Module] = [self.concept_creations]
+        if self.temporal_concept_creation is not None:
+            modules.append(self.temporal_concept_creation)
+        return modules
+
+    def freeze_concept_modules(self) -> None:
+        """Freeze visual and temporal concept modules (assignments stay fixed).
+
+        They also stay in eval mode while training, so encoder dropout cannot
+        change which prototypes a patch is assigned to. Concept losses then
+        contribute no gradients; only the decoder (and an unfrozen backbone) train."""
+        for module in self._concept_module_list():
+            for param in module.parameters():
+                param.requires_grad = False
+            module.eval()
+        self._concepts_frozen = True
+
+    def unfreeze_concept_modules(self) -> None:
+        for module in self._concept_module_list():
+            for param in module.parameters():
+                param.requires_grad = True
+            module.train(self.training)
+        self._concepts_frozen = False
+
+    def train(self, mode: bool = True) -> "ExplainableVidSalModel":
+        super().train(mode)
+        if getattr(self, "_concepts_frozen", False):
+            for module in self._concept_module_list():
+                module.eval()
+        return self
+
+    def warm_start_from_checkpoint(
+        self,
+        checkpoint: Union[str, os.PathLike, Dict[str, Any]],
+        *,
+        freeze_concepts: bool = True,
+        verbose: bool = True,
+    ) -> Dict[str, Any]:
+        """Initialise from a checkpoint whose architecture differs (e.g. no source gates).
+
+        Copies every tensor whose name and shape match; layers that are new or
+        changed shape (source score heads, source_weight_mlp, position prior,
+        single-source token projections) keep their fresh initialisation. Use
+        this for a new training run, not to resume one: optimizer/scheduler
+        state from the old run does not apply. The position prior keeps its
+        centre-bias initialisation unless the checkpoint already has one.
+        Do NOT call initialize_visual_prototypes_from_bank() afterwards; that
+        would overwrite the trained stage-4 prototypes."""
+        source = checkpoint
+        if not isinstance(checkpoint, dict):
+            source = torch.load(str(checkpoint), map_location="cpu", weights_only=False)
+        state = checkpoint_state_dict(source)
+        own = self.state_dict()
+        keep: Dict[str, Any] = {}
+        mismatched: List[str] = []
+        for key, value in state.items():
+            if key not in own:
+                continue
+            if torch.is_tensor(value) and torch.is_tensor(own[key]):
+                if tuple(value.shape) == tuple(own[key].shape):
+                    keep[key] = value
+                else:
+                    mismatched.append(key)
+            elif key.endswith("_extra_state"):
+                keep[key] = value  # e.g. temporal bank identity, still validated
+        self._partial_state_load = True
+        try:
+            result = self.load_state_dict(keep, strict=False)
+        finally:
+            self._partial_state_load = False
+        fresh = sorted(set(result.missing_keys))
+        unused = sorted(k for k in state if k not in own)
+        if freeze_concepts:
+            self.freeze_concept_modules()
+        summary = {
+            "loaded": len(keep),
+            "model_tensors": len(own),
+            "fresh_init": fresh,
+            "shape_mismatch_skipped": sorted(mismatched),
+            "unused_checkpoint_keys": unused,
+            "concepts_frozen": bool(freeze_concepts),
+        }
+        if verbose:
+            groups = sorted({k.split(".")[0] + "." + k.split(".")[1] if k.count(".") else k for k in fresh})
+            print(
+                f"Warm start: copied {len(keep)}/{len(own)} tensors; "
+                f"{len(fresh)} start fresh ({', '.join(groups[:12])}{' …' if len(groups) > 12 else ''}); "
+                f"{len(mismatched)} skipped for shape; concept modules "
+                f"{'frozen' if freeze_concepts else 'trainable'}.",
+                flush=True,
+            )
+        return summary
 
     def optimize_for_inference(self) -> "ExplainableVidSalModel":
         """Enable cudnn benchmark and TF32 matmul for fixed-size inference."""
@@ -3114,15 +3250,149 @@ def _masked_softmax(
     return torch.where(normalizer > 0, weights, torch.zeros_like(weights))
 
 
-def _load_position_prior_array(init: Any) -> Optional[torch.Tensor]:
-    """Mean-saliency prior as a float32 [h, w] tensor (array, tensor, or .npy path)."""
+DEFAULT_SALIENCY_TRAIN_ROOT = "/data/quantization/zaima/videosal_datasets/dhf1k/train"
+DEFAULT_CENTER_BIAS_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/position_priors"
+CENTER_BIAS_INIT = "center_bias"
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+
+
+def compute_center_bias_prior(
+    train_root: Union[str, os.PathLike] = DEFAULT_SALIENCY_TRAIN_ROOT,
+    size: Tuple[int, int] = (7, 12),
+    canvas_hw: Tuple[int, int] = (224, 384),
+    frame_step: int = 10,
+    cache_dir: Optional[Union[str, os.PathLike]] = DEFAULT_CENTER_BIAS_DIR,
+    overwrite: bool = False,
+) -> np.ndarray:
+    """Mean ground-truth saliency of the TRAINING split on the stage-4 grid.
+
+    Every frame_step-th map of every <video>/maps folder is resized to the model
+    canvas (bilinear), area-averaged to ``size`` cells and divided by its own
+    sum, so each frame counts equally. The mean is cached as .npy with a .json
+    provenance file and reused on later calls. Only training maps are read."""
+    from PIL import Image
+
+    h, w = int(size[0]), int(size[1])
+    root = Path(train_root).expanduser()
+    cache = None
+    if cache_dir is not None:
+        cache = Path(cache_dir).expanduser() / f"center_bias_{root.name}_{h}x{w}_step{int(frame_step)}.npy"
+        if cache.is_file() and not overwrite:
+            prior = np.load(cache)
+            if prior.shape == (h, w) and np.isfinite(prior).all():
+                return prior.astype(np.float32)
+    map_dirs = sorted(p for p in root.glob("*/maps") if p.is_dir())
+    if not map_dirs:
+        raise FileNotFoundError(f"No <video>/maps folders under {root}.")
+    canvas_h, canvas_w = int(canvas_hw[0]), int(canvas_hw[1])
+    if canvas_h % h or canvas_w % w:
+        raise ValueError("canvas_hw must be a multiple of the prior size.")
+    total = np.zeros((h, w), np.float64)
+    count = 0
+    for directory in map_dirs:
+        files = sorted(p for p in directory.iterdir() if p.suffix.lower() in _IMAGE_SUFFIXES)
+        for path in files[:: max(int(frame_step), 1)]:
+            with Image.open(path) as image:
+                values = np.asarray(
+                    image.convert("F").resize((canvas_w, canvas_h), Image.Resampling.BILINEAR),
+                    np.float64,
+                )
+            cells = values.reshape(h, canvas_h // h, w, canvas_w // w).mean(axis=(1, 3))
+            mass = cells.sum()
+            if np.isfinite(mass) and mass > 0:
+                total += cells / mass
+                count += 1
+    if count == 0:
+        raise ValueError(f"No nonempty saliency maps under {root}.")
+    prior = (total / count).astype(np.float32)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache.parent, suffix=".npy", delete=False) as handle:
+            np.save(handle, prior)
+            temporary = Path(handle.name)
+        os.replace(temporary, cache)
+        cache.with_suffix(".json").write_text(json.dumps({
+            "definition": "mean of per-frame normalised GT saliency, area-averaged to the stage-4 grid",
+            "train_root": str(root.resolve()), "size": [h, w], "canvas_hw": [canvas_h, canvas_w],
+            "frame_step": int(frame_step), "frames": count, "videos": len(map_dirs)}, indent=2))
+    return prior
+
+
+def _analytic_center_bias(size: Tuple[int, int]) -> np.ndarray:
+    """Fallback when the training maps are unavailable: separable Gaussian, sigma = 1/4 extent."""
+    h, w = int(size[0]), int(size[1])
+    y = np.exp(-0.5 * ((np.arange(h) - (h - 1) / 2) / max(h / 4, 1e-6)) ** 2)
+    x = np.exp(-0.5 * ((np.arange(w) - (w - 1) / 2) / max(w / 4, 1e-6)) ** 2)
+    return np.outer(y, x).astype(np.float32)
+
+
+def _load_position_prior_array(
+    init: Any, size: Tuple[int, int] = (7, 12)
+) -> Optional[torch.Tensor]:
+    """Mean-saliency prior as a float32 [h, w] tensor (array, tensor, .npy path, or "center_bias")."""
     if init is None:
         return None
-    if isinstance(init, (str, os.PathLike)):
+    if isinstance(init, str) and init == CENTER_BIAS_INIT:
+        try:
+            init = compute_center_bias_prior(size=size)
+        except (OSError, ValueError) as error:
+            import warnings
+
+            warnings.warn(
+                f"Dataset centre bias unavailable ({error}); using an analytic centre Gaussian "
+                "as the initial position prior.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            init = _analytic_center_bias(size)
+    elif isinstance(init, (str, os.PathLike)):
         init = np.load(str(init))
     if not torch.is_tensor(init):
         init = np.asarray(init)
     return torch.as_tensor(init, dtype=torch.float32)
+
+
+def checkpoint_state_dict(checkpoint: Dict[str, Any]) -> Dict[str, Any]:
+    """The model state dict inside a training checkpoint (or the dict itself)."""
+    for key in ("model_state_dict", "state_dict", "model"):
+        value = checkpoint.get(key) if isinstance(checkpoint, dict) else None
+        if isinstance(value, dict) and any(torch.is_tensor(v) for v in value.values()):
+            return value
+    return checkpoint
+
+
+def checkpoint_uses_source_weights(checkpoint: Dict[str, Any]) -> bool:
+    """True if the checkpoint has source-weighted gate parameters."""
+    return any(".source_weight_mlp." in key for key in checkpoint_state_dict(checkpoint))
+
+
+def resolve_checkpoint_model_kwargs(
+    model_kwargs: Dict[str, Any], checkpoint: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Fill source_weighted_gate from the checkpoint when the config does not say.
+
+    Older configs omit the flag, and the constructor default is now True; this
+    keeps checkpoints trained with the single slot softmax loadable."""
+    kwargs = dict(model_kwargs)
+    if "source_weighted_gate" not in kwargs:
+        kwargs["source_weighted_gate"] = checkpoint_uses_source_weights(checkpoint)
+    return kwargs
+
+
+@torch.no_grad()
+def summarize_source_weights(
+    prediction_out: Dict[str, Any], stage: str = "stage4"
+) -> Optional[Dict[str, float]]:
+    """Mean source weight per source over a batch (needs decoder diagnostics).
+
+    Use it to watch that position does not take over: if it dominates, raise
+    position_source_dropout."""
+    weights = (prediction_out.get("stage_source_weights") or {}).get(stage)
+    if weights is None:
+        return None
+    names = prediction_out.get("gate_source_names") or ("visual", "temporal", "position")
+    means = weights.float().mean(dim=tuple(i for i in range(weights.dim()) if i != 2))
+    return {name: float(value) for name, value in zip(names, means)}
 
 
 def _position_prior_logits(prior: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:

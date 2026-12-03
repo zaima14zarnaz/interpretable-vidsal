@@ -1,4 +1,5 @@
 # 1. Generate prototype graph (edit ACTION/CHECKPOINT_PATH/OUTPUT_DIR in the script)
+# From prot_graphs/
 python generate_prot_graph.py
 
 # 2. View visual similarity / prototype graph
@@ -6,16 +7,24 @@ python generate_vis_sim_graph.py
 
 # 3. Find similar visual patterns between the salient patches in a given sample
 # and other patches activating the same prototypes in other samples.
-# Use an existing checkpoint path (20261113_143711 was removed on this machine).
-python find_vis_pattern.py \
-  --dataset-dir /data/quantization/zaima/videosal_datasets/dhf1k/train \
-  --video-id 090 \
-  --frame-name 0032.png \
-  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261115_030905/epoch_119.pth \
-  --query-patch-count 5 \
+# Run from report_builder/. generate_prot_graph.py is resolved from ../prot_graphs/.
+python explanation_report.py \
   --device cuda:0 \
+  --llm-device cuda:0 \
+  --lowlevel-pool-size 300 \
+  --attn-implementation sdpa \
+  --dataset-dir /data/quantization/zaima/videosal_datasets/dhf1k/train \
+  --video-id 020 \
+  --frame-name 0032.png \
+  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261129_154720/epoch_200.pth \
+  --query-patch-count 5 \
   --api-image-max-side 256 \
-  --api-jpeg-quality 90
+  --api-jpeg-quality 90 \
+  --prototype-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/prot_graphs/generate_prot_graph.py \
+  --prototype-graph-dir /data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/visual_prototypes \
+  --temporal-graph-dir /data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/temporal_prototypes \
+  --temporal-cluster-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/form_temporal_clusters.py \
+  --temporal-viewer-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/view_temporal_clusters.py 
 
 # View report
-python find_vis_pattern.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/pattern_report_outputs/090_0032.png
+python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/report_builder/pattern_report_outputs/020_0032.png
