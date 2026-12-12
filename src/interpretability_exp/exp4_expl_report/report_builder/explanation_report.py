@@ -27,10 +27,33 @@ Temporal additions (this version)
 * Temporal cards show a short clip of the patch (--clip-frames frames ending
   at the target, sprite strip under clips/); a Play button plays all clips of
   the panel once, together, aligned on their target frame.
-* The explanation panel is a placeholder: LLM visual pattern title and
-  description, matched temporal speed/direction, concept contribution weights
-  and the unary/contextual scores of the matched concepts' decoder slots
-  (CONCEPT_SLOT_OUTPUTS / CONCEPT_SLOT_LAYOUT).
+* The Explanation panel comes first and has two levels, both built by
+  explanation_flow_chart.explain_patch. Level 1 is one figure for a general
+  viewer: a one-sentence summary, the frame with the outlines of the patch's
+  three largest described gate terms, a card with examples and one bar per term, the
+  leading concept's priority with and without the contextual score, and one
+  similar patch that ranks lower. Level 2 ("Show the numbers behind this
+  figure", collapsed) starts with "How the stage-4 gate is computed": the gate in
+  four steps with this patch's own values. The fixed numeric template follows: a breadcrumb through the
+  computation, the stage-4 coverage line, the source table (M, w, w*M, share of
+  the gate; significant = w above 1/3), and per significant source a scoring
+  sheet and the patches with a higher source-derived saliency that the model
+  ranks lower. Every number is a
+  term of the exact gate decomposition. "Print PDF" prints the selected patch
+  from the browser (Letter or A4): level 1 on page 1; level 2 from page 2, with
+  the gate steps first, then the tables (on a third page if they need the room).
+* Each visual and temporal evidence row has a "Where <concept> fires" tile next
+  to the anchor: the concept's activation a_ij over this frame.
+* explanation_size_survey.py aggregates the explanation size over many reports.
+* --stage {stage4,stage3} (default stage4) chooses the decoder stage the report
+  explains. With stage3 the anchors are stage-3 patches (14x24 grid), the visual
+  evidence comes from a stage-3 prototype graph (generate_prot_graph.py --stage
+  stage3; pass it with --prototype-graph-dir), and the Explanation panel
+  decomposes the stage-3 gate G_3 = HW * sum_c w_c * M_c with the stage-3
+  decoder's own slots, scores and source weights. Temporal concepts are the
+  shared stage-4 bank: the stage-3 gate reads them at the stage-4 cell under
+  each stage-3 cell, and the temporal evidence uses that cell. The stage is
+  recorded in report.json; --view-only and --describe-only reuse it.
 
 Previous description
 --------------------
@@ -132,6 +155,7 @@ import sqlite3
 import sys
 import time
 import webbrowser
+import zlib
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -152,7 +176,7 @@ from find_concept_matches import (  # noqa: E402
     validate_retrieved_matches, video_key)
 # Rule-based (flow-chart) explanation shown in the Explanation panel.
 from explanation_flow_chart import (  # noqa: E402
-    cell_top_prototypes, explain_patch, frame_score_maps, reference_cells, render_frame_maps)
+    explain_patch, frame_score_maps, priority_maps, render_activation_maps, render_frame_maps, slot_table)
 
 SCRIPT_DIR = Path(__file__).resolve().parent        # file-root/report_builder
 FILE_ROOT = SCRIPT_DIR.parent                          # file-root
@@ -182,6 +206,10 @@ DEFAULT_TEMPORAL_BANK_DIR = Path(
 # not change the prediction (replay still checks saliency against the graph).
 REPLAY_DECODER_DIAGNOSTICS = True
 SOURCE_NAMES = ("visual", "temporal", "position")
+# Decoder stage the report explains (--stage). set_explain_stage() points every
+# stage-dependent output path below at it.
+EXPLAIN_STAGE = "stage4"
+EXPLAIN_STAGE_CHOICES = ("stage4", "stage3")
 # Per-concept-slot outputs, shape [B,T,S,H,W] or [B,T,H,W,S] (S = concept slots).
 CONCEPT_SLOT_OUTPUTS = {
     "unary": ("prediction_out", "stage_unary_scores", "stage4"),
@@ -206,11 +234,49 @@ SOURCE_CONTRIBUTION_OUTPUT = ("prediction_out", "stage_source_contributions", "s
 # softmax of the learned `position_prior` logits over the stage-4 grid, so it sums
 # to 1 over patches and does not depend on the input video.
 POSITION_PRIOR_OUTPUT = ("prediction_out", "stage_position_prior_maps", "stage4")
+# The four stage-4 paths above are the defaults; set_explain_stage() repoints them.
 # Per-stage gates (model.py: stage_gates[stage] = the decoder block's priority_mask).
 # Gate units: mean 1 over the stage's grid, so a value of 2.0 means twice the frame
 # average. Finer stages are averaged over each stage-4 cell's footprint.
 GATE_OUTPUT = ("prediction_out", "stage_gates")
 GATE_STAGES = ("stage1", "stage2", "stage3", "stage4")
+
+
+def stage_number(stage=None):
+    return str(stage or EXPLAIN_STAGE).replace("stage", "")
+
+
+def stage_dash(stage=None):
+    """'stage-4' / 'stage-3' for prose."""
+    return f"stage-{stage_number(stage)}"
+
+
+def set_explain_stage(stage, helper=None):
+    """Explain `stage` (stage4 or stage3): its decoder slots, scores, source weights,
+    contributions and position prior, its concept bank, and (through the graph
+    helper) its patch grid and descriptor features. Temporal slot IDs always come
+    from the shared stage-4 temporal bank; the stage-3 gate samples them at the
+    stage-4 cell under each stage-3 cell (model.py _temporal_modality), which
+    cell_vector reproduces with map_cell."""
+    global EXPLAIN_STAGE, CONCEPT_SLOT_OUTPUTS, CONCEPT_SLOT_LAYOUT
+    global SOURCE_WEIGHT_OUTPUT, SOURCE_CONTRIBUTION_OUTPUT, POSITION_PRIOR_OUTPUT
+    if stage not in EXPLAIN_STAGE_CHOICES:
+        raise ValueError(f"--stage must be one of {EXPLAIN_STAGE_CHOICES}, not {stage!r}")
+    EXPLAIN_STAGE = stage
+    CONCEPT_SLOT_OUTPUTS = {name: (*path[:-1], stage) for name, path in CONCEPT_SLOT_OUTPUTS.items()}
+    CONCEPT_SLOT_LAYOUT = (
+        ("visual", ("concept_out", stage, "active_visual_prototype_indices")),
+        ("temporal", ("concept_out", "stage4", "temporal_out", "active_temporal_prototype_indices")),
+    )
+    SOURCE_WEIGHT_OUTPUT = ("prediction_out", "stage_source_weights", stage)
+    SOURCE_CONTRIBUTION_OUTPUT = ("prediction_out", "stage_source_contributions", stage)
+    POSITION_PRIOR_OUTPUT = ("prediction_out", "stage_position_prior_maps", stage)
+    if helper is not None:
+        if hasattr(helper, "set_graph_stage"):
+            helper.set_graph_stage(stage)
+        elif stage != "stage4":
+            raise RuntimeError("generate_prot_graph.py has no set_graph_stage(); use the version with --stage "
+                               "to explain stage 3.")
 # A sharing patch "beats" this patch on the stage-4 gate only by more than this
 # relative margin (avoids remarks on ties).
 GATE_REMARK_MARGIN = 0.05
@@ -1448,7 +1514,7 @@ def anchor_signal_values(signals, anchor, visual_pid, temporal_pid, visual_m=Non
                 "available": True, "kind": "derived_priority_share",
                 "values": {k: v / total for k, v in sums.items()}, "raw_priority_sums": sums,
                 "fallback_reason": weight_problem,
-                "definition": ("share of the stage-4 decoder concept priorities over the anchor patch's valid "
+                "definition": (f"share of the {stage_dash()} decoder concept priorities over the anchor patch's valid "
                                "concept slots (source weights unavailable: " + str(weight_problem) + ")")}
     return json_ready(out)
 
@@ -1666,7 +1732,7 @@ class MatchScorer:
                                                               enabled=bool(self.manifest.get("amp_enabled"))):
             result = self.model(rgb.to(self.device), return_details=True, return_concept_losses=False,
                                 return_decoder_diagnostics=True, cached_optical_flow=flow)
-        info = self.helper.extract_stage(result["concept_out"]["stage4"], 1, "stage4")
+        info = self.helper.extract_stage(result["concept_out"][EXPLAIN_STAGE], 1, EXPLAIN_STAGE)
         return result, int(info["h"]), int(info["w"])
 
     def percentile(self, node, source, prototype_id, score="unary"):
@@ -1706,11 +1772,11 @@ def graph_member_saliency(retriever, prototype_id, exclude_ids=(), fallback=None
             "mean": float(np.mean(values)) if values else None, "std": float(np.std(values)) if values else None,
             "sources": dict(sources),
             "definition": ("predicted-saliency percentile of every graph member of the prototype, each within its "
-                           "own frame (mean saliency_map per stage-4 cell, ascending midrank); mean ± std")}
+                           f"own frame (mean saliency_map per {stage_dash()} cell, ascending midrank); mean ± std")}
 
 
 class VisualGridSaliency:
-    """pred_percentile of the visual graph's stage-4 cell covering a (dataset, video, target) cell.
+    """pred_percentile of the visual graph's cell (explained stage) covering a (dataset, video, target) cell.
 
     Fallback for temporal-graph members whose own nodes carry no saliency."""
     def __init__(self, con):
@@ -1723,7 +1789,7 @@ class VisualGridSaliency:
             cells = {}
             if frame is not None:
                 for r in self.con.execute("SELECT row, col, grid_h, grid_w, pred_percentile FROM nodes "
-                                          "WHERE frame_id=? AND stage='stage4'", (frame[0],)):
+                                          "WHERE frame_id=? AND stage=?", (frame[0], EXPLAIN_STAGE)):
                     cells[(r["row"], r["col"])] = (r["grid_h"], r["grid_w"], r["pred_percentile"])
             self._frames[key] = cells
         cells = self._frames[key]
@@ -1795,7 +1861,7 @@ def position_prior_at(signals, row, col, grid_h, grid_w):
     return {"available": True, "value": value, "relative": value * prior.size,
             "rank": int(1 + (prior > value).sum()), "out_of": int(prior.size),
             "percentile": midrank_percentile(prior.ravel(), value),
-            "definition": ("M_pos: softmax of the learned position_prior over the stage-4 grid (input independent); "
+            "definition": (f"M_pos: softmax of the learned position_prior over the {stage_dash()} grid (input independent); "
                            "relative = value x number of cells (1 = average location)")}
 
 
@@ -1817,12 +1883,12 @@ def cell_category_contributions(signals, row, col, grid_h, grid_w):
 def frame_context(signals, outdir, grid=None):
     """Per-frame model readings shared by every anchor: signals, saliency percentiles and raw values.
 
-    grid: the stage-4 (grid_h, grid_w); needed for the absolute gate maps."""
+    grid: the explained stage's (grid_h, grid_w); needed for the absolute gate maps."""
     outdir = Path(outdir)
     load = lambda name: np.load(outdir / name) if (outdir / name).is_file() else None
     ctx = {"signals": signals, "saliency": load("patch_percentiles.npy"), "scores": load("patch_scores.npy"),
            "grid": None if grid is None else tuple(map(int, grid))}
-    ctx["gates"] = frame_gate_maps(ctx) if ctx["grid"] else {"available": False, "reason": "stage-4 grid unknown"}
+    ctx["gates"] = frame_gate_maps(ctx) if ctx["grid"] else {"available": False, "reason": f"{stage_dash()} grid unknown"}
     return ctx
 
 
@@ -1940,8 +2006,8 @@ def frame_gate_maps(frame_ctx):
                                  for r in range(gh)])
         out["stages"][stage] = {"available": True, "map": pool_to_grid(values, gh, gw),
                                 "native_grid": list(_spatial_2d(gate["array"]).shape)}
-    if "total" not in out and (out["stages"].get("stage4") or {}).get("available"):
-        out["total"], out["available"] = out["stages"]["stage4"]["map"], True
+    if "total" not in out and (out["stages"].get(EXPLAIN_STAGE) or {}).get("available"):
+        out["total"], out["available"] = out["stages"][EXPLAIN_STAGE]["map"], True
     scores = frame_ctx.get("scores")
     if scores is not None:
         scores = np.asarray(scores, dtype=np.float64)
@@ -2174,8 +2240,8 @@ def position_saliency_table(con, n=POSITION_GRID):
         SELECT MIN({n - 1}, CAST((row + 0.5) * {n} / grid_h AS INTEGER)) AS br,
                MIN({n - 1}, CAST((col + 0.5) * {n} / grid_w AS INTEGER)) AS bc,
                COUNT(*) AS n, AVG(pred_percentile) AS mean, AVG(pred_percentile * pred_percentile) AS mean_sq
-        FROM nodes WHERE stage = 'stage4' AND pred_percentile IS NOT NULL GROUP BY br, bc""").fetchall()
-    frames = con.execute("SELECT COUNT(DISTINCT frame_id) FROM nodes WHERE stage = 'stage4'").fetchone()[0]
+        FROM nodes WHERE stage = ? AND pred_percentile IS NOT NULL GROUP BY br, bc""", (EXPLAIN_STAGE,)).fetchall()
+    frames = con.execute("SELECT COUNT(DISTINCT frame_id) FROM nodes WHERE stage = ?", (EXPLAIN_STAGE,)).fetchone()[0]
     table = {}
     for r in rows:
         variance = max(0., float(r["mean_sq"]) - float(r["mean"]) ** 2)
@@ -2183,7 +2249,7 @@ def position_saliency_table(con, n=POSITION_GRID):
                                                      "std": 100 * math.sqrt(variance)}
     return {"blocks": table, "grid": n, "frames": int(frames),
             "definition": ("predicted-saliency percentile within each patch's own frame (graph cache), pooled over "
-                           "all stage-4 patches of the visual prototype graph whose cell centre lies in the block")}
+                           f"all {stage_dash()} patches of the visual prototype graph whose cell centre lies in the block")}
 
 
 def position_inputs(anchor, table):
@@ -2425,7 +2491,7 @@ def explanation_facts(entry):
         for source, letter, word, item in items:
             if item.get("available"):
                 same_grid = item.get("grid") in (None, [entry["anchor"]["grid_h"], entry["anchor"]["grid_w"]])
-                grid = "stage 4" if source == "visual" or same_grid else "temporal-grid"
+                grid = f"stage {stage_number()}" if source == "visual" or same_grid else "temporal-grid"
                 note = "this patch included" if item["anchor_included"] else "this patch not among them"
                 lines.append(f"{item['count']} out of {item['total']} {grid} patches in the given frame have {word} "
                              f"prototype {letter}{item['prototype_id']} in their top-{item['k']} activated prototypes "
@@ -2517,48 +2583,18 @@ def explanation_facts(entry):
         lines = []
         if gate.get("available"):
             terms = " + ".join(f"{k} {v:.2f}" for k, v in (gate.get("sources") or {}).items())
-            lines.append(f"Stage-4 gate: {gate['value']:.2f}× the frame average (rank {gate['rank']} of "
+            lines.append(f"{stage_dash().capitalize()} gate: {gate['value']:.2f}× the frame average (rank {gate['rank']} of "
                          f"{gate['out_of']} patches){' = ' + terms if terms else ''}.")
         else:
-            lines.append(f"Stage-4 gate unavailable ({gate.get('reason') or 'not in the model output'}).")
+            lines.append(f"{stage_dash().capitalize()} gate unavailable ({gate.get('reason') or 'not in the model output'}).")
         stages = _stage_gate_list(gate)
         if stages:
             lines.append(f"Gate of every decoder stage at this cell (finer stages averaged over it): {stages}.")
         lines.extend(_agreement_lines(inputs.get("gate_agreement") or {}))
-        lines.append("Gate units: 1.0 is the frame average; the three stage-4 source terms add up to the gate, "
+        lines.append(f"Gate units: 1.0 is the frame average; the three {stage_dash()} source terms add up to the gate, "
                      "so they can be compared across patches (unlike the percentages above).")
         sections.append({"key": "gate", "title": "Absolute gate at this patch", "lines": lines})
     return sections
-
-
-def table_prototype_saliency(maps, anchors, graph, tgraph, grid):
-    """Graph saliency (mean ± std percentile of the prototype's graph patches) of every top-3
-    prototype at the salient anchors, the typical patch and the frame's peak: the prototypes the
-    explanation tables list. Needs the prototype graphs, so it runs at prepare time."""
-    if not maps.get("gate"):
-        return {}
-    gh, gw = grid
-    refs = reference_cells(maps, (-1, -1))
-    cells = {tuple(c) for c in refs.values() if c}
-    cells |= {map_cell(a["row"], a["col"], a["grid_h"], a["grid_w"], gh, gw) for a in anchors}
-    out = {}
-    for bank, retriever in (("visual", graph), ("temporal", tgraph)):
-        tops = (maps.get("top_prototypes") or {}).get(bank) or {}
-        pids = sorted({pid for c in cells for pid, _ in tops.get(f"{c[0]},{c[1]}", [])})
-        if retriever is None or not pids:
-            continue
-        fallback = VisualGridSaliency(graph.con) if bank == "temporal" else None
-        stats = {}
-        for pid in pids:
-            try:
-                item = graph_member_saliency(retriever, pid, fallback=fallback)
-            except (ValueError, KeyError, sqlite3.Error) as error:
-                print(f"Graph saliency of {bank} prototype {pid} unavailable: {error}", flush=True)
-                continue
-            if item.get("available"):
-                stats[str(pid)] = {"mean": item["mean"], "std": item["std"], "count": item["count"]}
-        out[bank] = stats
-    return out
 
 
 def frame_source_grids(signals, gh, gw):
@@ -2571,6 +2607,49 @@ def frame_source_grids(signals, gh, gw):
         return None
     stack = np.asarray(cells, dtype=np.float64)
     return {name: stack[..., i] for i, name in enumerate(SOURCE_NAMES)}
+
+
+def anchor_grid_cell(entry, maps):
+    """The anchor's (row, col) on the explanation maps' stage-4 grid."""
+    gate = (entry.get("explanation_inputs") or {}).get("gate") or {}
+    if gate.get("cell"):
+        return tuple(int(v) for v in gate["cell"])
+    anchor = entry["anchor"]
+    grid = (maps or {}).get("grid") or (anchor["grid_h"], anchor["grid_w"])
+    return tuple(map_cell(anchor["row"], anchor["col"], anchor["grid_h"], anchor["grid_w"], *grid))
+
+
+EXAMPLES_SHOWN = 3   # "looks like" examples per visual card of the level-1 figure
+CATEGORY_STOPWORDS = frozenset("""a an and are as at by for from in into is it its of on or the their they this that these those to
+    with all both each most many more than half some several majority patch patches image images rectangle rectangles inside shown
+    show shows showing contain contains containing depict depicts depicting feature features part parts object objects common
+    shared share same similar category type kind scene other various different such like surface surfaces area areas region
+    regions visible piece section""".split())
+
+
+def category_words(text):
+    """Content words of a short LLM phrase, with simple plurals folded ("faces" -> "face")."""
+    words = re.findall(r"[a-z]+", re.sub(r"['’]s\b", "", str(text or "").lower()))
+    fold = lambda w: w[:-3] + "y" if w.endswith("ies") and len(w) > 4 else w[:-1] if w.endswith("s") and not w.endswith("ss") and len(w) > 3 else w
+    return {fold(w) for w in words if w not in CATEGORY_STOPWORDS and len(w) > 2} - CATEGORY_STOPWORDS
+
+
+def example_order(analysis, count, shown=EXAMPLES_SHOWN):
+    """Indices of the matches to show as examples of a visual pattern.
+
+    Order: matches that support the pattern and whose object (LLM) belongs to the shared semantic
+    category, other supporting matches, matches of unknown support, then non-supporting ones. Ties
+    keep the retrieval order (visual similarity). An object belongs to the category when the two LLM
+    phrases share a content word; without a shared category only support counts."""
+    semantic = str((analysis or {}).get("semantic_similarity") or "")
+    category = set() if re.match(r"\s*(none|no|n/a)\b", semantic, re.I) else category_words(semantic)
+    patches = {p["index"]: p for p in (analysis or {}).get("patches") or []}
+
+    def key(i):
+        patch = patches.get(i + 1) or {}   # index 0 is the anchor
+        support = {"supporting": 0, "non-supporting": 2}.get(patch.get("support"), 1)
+        return support, not (category & category_words(patch.get("semantic_object_or_part"))), i
+    return sorted(range(count), key=key)[:shown]
 
 
 def flow_chart_info(entry, report):
@@ -2588,6 +2667,7 @@ def flow_chart_info(entry, report):
     speed = inputs.get("temporal_speed") or {}
     patterns = {int(g["prototype_id"]): g.get("pattern_analysis") or {}
                 for g in visual_groups_of(entry) if g.get("prototype_id") is not None}
+    groups = {int(g["prototype_id"]): g for g in visual_groups_of(entry) if g.get("prototype_id") is not None}
 
     def stats(item):
         item = item or {}
@@ -2621,6 +2701,13 @@ def flow_chart_info(entry, report):
                 "typical_context": stats(record.get("members_contextual")),
                 "title": pattern.get("title"), "description": pattern.get("description"),
                 "semantic": pattern.get("semantic_similarity"),
+                # Still waiting for the LLM, as opposed to described without finding a pattern.
+                "pending": source == "visual" and ((groups.get(pid) or {}).get("query") or {}).get("status") in ("pending", "failed"),
+                "examples": example_order(pattern, len(groups[pid]["matches"])) if source == "visual" and pid in groups else None,
+                # False only when the LLM listed this patch as an exception to the pattern it named.
+                "anchor_supports": ("Anchor" not in (pattern.get("nonsupporting_patches") or [])) if source == "visual" else None,
+                "motion_bin": motion.get("dominant_bin") if matched and motion.get("available") else None,
+                "static_fraction": motion.get("static_fraction_mean") if matched and motion.get("available") else None,
                 "direction": motion.get("direction") if matched else None,
                 "speed_pct": speed.get("member_percentile_mean") if matched else None})
         concepts[source] = records
@@ -2659,6 +2746,14 @@ def flow_chart_info(entry, report):
         "peers": peers,
         "maps": report.get("explanation_maps"),
         "map_images": (report.get("explanation_maps") or {}).get("images"),
+        "activation_images": (report.get("explanation_maps") or {}).get("activation_images") or {},
+        # Evidence cards the scoring sheet links to: visual tab index per prototype, temporal card.
+        "cards": {"visual": {str(g.get("prototype_id")): i for i, g in enumerate(visual_groups_of(entry))
+                             if g.get("prototype_id") is not None},
+                  "temporal": ({str(selection["selected_prototype_id"]): 0}
+                               if selection.get("selected_prototype_id") is not None else {})},
+        # Size of the salient set: the coverage line asks whether stage 4 ranks the patch within it.
+        "salient_count": len(report.get("anchors") or []),
         "frame_file": "frame.png",
     }
 
@@ -2668,7 +2763,8 @@ def _agreement_lines(agreement):
     if not agreement.get("available"):
         return []
     stages = agreement.get("stages") or agreement.get("spearman") or {}
-    names = [("stage4_gate", "stage-4 gate")] + [(s, s) for s in GATE_STAGES if s != "stage4"]
+    # "stage4_gate" is the stored key of the explained stage's gate (kept for older reports).
+    names = [("stage4_gate", f"{stage_dash()} gate")] + [(s, s) for s in GATE_STAGES if s != EXPLAIN_STAGE]
     lines, flat = [], []
     top = f"{agreement.get('top_fraction', GATE_TOP_FRACTION):.0%}"
     for key, label in names:
@@ -2691,7 +2787,7 @@ def _agreement_lines(agreement):
         lines.append(text + ".")
     if not lines and not flat:
         return []
-    head = [f"Agreement of each gate with the final saliency over the frame's {agreement['cells']} stage-4 cells:"]
+    head = [f"Agreement of each gate with the final saliency over the frame's {agreement['cells']} {stage_dash()} cells:"]
     tail = [f"Flat gates (no spatial gating, std < {GATE_FLAT_STD}): {', '.join(flat)}."] if flat else []
     return head + lines + tail
 
@@ -2709,7 +2805,7 @@ def _gate_text(gate):
     parts = []
     if gate.get("available"):
         terms = " + ".join(f"{k} {v:.2f}" for k, v in (gate.get("sources") or {}).items())
-        parts.append(f"Stage-4 gate {gate['value']:.2f} (rank {gate['rank']}/{gate['out_of']})"
+        parts.append(f"{stage_dash().capitalize()} gate {gate['value']:.2f} (rank {gate['rank']}/{gate['out_of']})"
                      + (f" = {terms}" if terms else ""))
     stages = (gate.get("stages") or {})
     if stages:
@@ -2741,19 +2837,19 @@ def _gate_remarks(patches, label):
         w_name = "this patch" if winner["is_anchor"] else f"cell ({winner['cell'][0]}, {winner['cell'][1]})"
         l_name = "this patch" if loser["is_anchor"] else f"cell ({loser['cell'][0]}, {loser['cell'][1]})"
         w_st, l_st = (winner["gate"].get("stages") or {}), (loser["gate"].get("stages") or {})
-        ahead = [s for s in GATE_STAGES if s != "stage4" and s in w_st and s in l_st
+        ahead = [s for s in GATE_STAGES if s != EXPLAIN_STAGE and s in w_st and s in l_st
                  and w_st[s]["value"] > l_st[s]["value"] * (1 + GATE_REMARK_MARGIN)]
         where = (f"; {w_name} leads in the {', '.join(ahead)} gate{'s' if len(ahead) > 1 else ''}, whose concepts "
                  "are not interpreted" if ahead else
                  "; no decoder stage's gate favours it either, so the difference arises after gating "
                  "(feature and ungated decoder paths)")
-        remarks.append(f"– Not explained by stage 4: {w_name} has higher saliency than {l_name}, but its stage-4 "
+        remarks.append(f"– Not explained by stage {stage_number()}: {w_name} has higher saliency than {l_name}, but its {stage_dash()} "
                        f"gate is lower ({winner['gate']['value']:.2f} vs {loser['gate']['value']:.2f}){where}.")
     if len(remarks) > SHARING_PATCHES_SHOWN:
         extra = len(remarks) - SHARING_PATCHES_SHOWN
         remarks = remarks[:SHARING_PATCHES_SHOWN] + [f"– … and {extra} more such patches."]
     if compared:
-        remarks.insert(0, f"Stage-4 gate agrees with the saliency order for {explained} of the {compared} other "
+        remarks.insert(0, f"{stage_dash().capitalize()} gate agrees with the saliency order for {explained} of the {compared} other "
                           f"patches with {label} (ties within {GATE_REMARK_MARGIN:.0%} count as agreeing).")
     return remarks
 
@@ -2829,7 +2925,7 @@ def save_match_assets(node, source_dir, outdir, prefix=""):
     crop_path = Path("crops") / f"{prefix}node_{node['id']}.png"
     image.crop(crop_box(node, image.size)).save(outdir / crop_path)
     node.update(crop_file=crop_path.as_posix(), frame_file=frame_path.as_posix(),
-                crop_source="cached model-input RGB thumbnail; uniform stage4 cell, not a receptive-field boundary")
+                crop_source=f"cached model-input RGB thumbnail; uniform {EXPLAIN_STAGE} cell, not a receptive-field boundary")
     return node
 
 
@@ -2925,10 +3021,10 @@ def replay_frame(args, helper, graph, frame, manifest, outdir):
         prediction = result["saliency_map"].detach().float().cpu()
         if prediction.ndim != 4 or tuple(prediction.shape[:2]) != (1, 1) or not bool(torch.isfinite(prediction).all()):
             raise ValueError("Expected a finite predicted saliency_map [1,1,H,W].")
-        detail = result.get("concept_out", {}).get("stage4")
+        detail = result.get("concept_out", {}).get(EXPLAIN_STAGE)
         if detail is None:
-            raise ValueError("Replay must expose native concept_out['stage4'].")
-        info = helper.extract_stage(detail, 1, "stage4")
+            raise ValueError(f"Replay must expose native concept_out[{EXPLAIN_STAGE!r}].")
+        info = helper.extract_stage(detail, 1, EXPLAIN_STAGE)
         h, w = info["h"], info["w"]
         if info["m"] != graph.prototype_count or info["weights"] is None:
             raise ValueError("Replay must expose native activations for the same full prototype bank.")
@@ -2972,9 +3068,9 @@ def replay_frame(args, helper, graph, frame, manifest, outdir):
         if on_demand:
             records = graph.register_query_frame(frame, info, live_features, live_rgb, scores, percentiles)
         else:
-            records = graph.con.execute("SELECT id,row,col,grid_h,grid_w,pred_score FROM nodes WHERE frame_id=? AND stage='stage4' ORDER BY row,col", (frame["id"],)).fetchall()
+            records = graph.con.execute("SELECT id,row,col,grid_h,grid_w,pred_score FROM nodes WHERE frame_id=? AND stage=? ORDER BY row,col", (frame["id"], EXPLAIN_STAGE)).fetchall()
             if len(records) != h*w or any((r["grid_h"], r["grid_w"], r["row"], r["col"]) != (h, w, i//w, i%w) for i, r in enumerate(records)):
-                raise ValueError("Replay stage4 grid differs from the graph.")
+                raise ValueError(f"Replay {EXPLAIN_STAGE} grid differs from the graph (is --prototype-graph-dir a {EXPLAIN_STAGE} graph?).")
             node_ids = [int(row["id"]) for row in records]
             descriptors = graph.descriptors(node_ids)
             cached = np.stack([descriptors[nid][0] for nid in node_ids])
@@ -2996,7 +3092,20 @@ def replay_frame(args, helper, graph, frame, manifest, outdir):
                     raise ValueError(f"Replay assignments differ for patch {nid}; refusing mixed prototype-overlap metadata.")
             cached_scores = np.array([r["pred_score"] for r in records]).reshape(h, w)
             if not np.allclose(scores, cached_scores, atol=args.replay_score_atol, rtol=.005):
-                raise ValueError("Replayed saliency differs from cached saliency. Check model source/configuration and graph provenance.")
+                diff = np.abs(scores - cached_scores)
+                bad = diff > args.replay_score_atol + .005 * np.abs(cached_scores)
+                cached_pct = helper.midrank_percentiles(cached_scores).reshape(h, w)
+                salient_now = percentiles >= args.saliency_percentile
+                salient_then = cached_pct >= args.saliency_percentile
+                raise ValueError(
+                    "Replayed saliency differs from cached saliency: "
+                    f"{int(bad.sum())} of {bad.size} cells outside atol={args.replay_score_atol:g} + rtol=0.005; "
+                    f"max abs difference {float(diff.max()):.3g} (score range {float(np.ptp(cached_scores)):.3g}); "
+                    f"max within-frame percentile change {float(np.max(np.abs(percentiles - cached_pct))):.3g}; "
+                    f"salient cells {'unchanged' if np.array_equal(salient_now, salient_then) else 'CHANGED'}. "
+                    "A tiny difference with unchanged salient cells is GPU/AMP nondeterminism (cuDNN benchmark "
+                    "algorithm choice); rerun with a larger --replay-score-atol (e.g. 1e-3). A large difference "
+                    "means the model, checkpoint or configuration differs from the graph's.")
             if not np.allclose(live_rgb, cached_rgb, atol=1e-5, rtol=1e-5):
                 raise ValueError("Replay RGB descriptors differ from prototype graph extraction preprocessing.")
         image = Image.fromarray((last_rgb.permute(1, 2, 0).numpy().clip(0, 1)*255).astype(np.uint8))
@@ -3195,7 +3304,7 @@ def open_lowlevel(args, helper, graph, source_dir):
     if features_path.is_file():
         pool = json.loads(features_path.read_text())
     if pool is None:
-        ids = [int(r[0]) for r in graph.con.execute("SELECT id FROM nodes WHERE stage='stage4' ORDER BY id")]
+        ids = [int(r[0]) for r in graph.con.execute("SELECT id FROM nodes WHERE stage=? ORDER BY id", (EXPLAIN_STAGE,))]
         rng = np.random.default_rng(LOWLEVEL_POOL_SEED)
         chosen = sorted(rng.choice(ids, min(args.lowlevel_pool_size, len(ids)), replace=False).tolist())
         features, used, frames = [], [], {}
@@ -3590,13 +3699,327 @@ def extract_pattern_analysis(text, match_count):
         "unknown_patches": unknown, "patches": patches, "warnings": list(dict.fromkeys(warnings))}
 
 
+# Equations and symbols of the "How the stage-4 gate is computed" section, typeset with LaTeX (Computer Modern)
+# and stored as outlines, so viewing needs neither LaTeX nor a network. zlib + base64 of
+# {key: [width pt, height pt, svg, alt text]}. The LaTeX source of each equation is in explanation_flow_chart.EQUATIONS.
+GATE_MATH = (
+    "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"
+)
+
+
+# Outline of the subscript "3" (Computer Modern, same size and scale as the "4" of G_4 in
+# GATE_MATH eq4), so the stage-3 report shows G_3 without re-typesetting the equation.
+GATE_MATH_SUB4_GLYPH = "g1_0"
+GATE_MATH_SUB3_PATH = 'M 1.79 -2.19 C 2.3 -2.19 2.67 -1.83 2.67 -1.13 C 2.67 -0.32 2.19 -0.07 1.82 -0.07 C 1.56 -0.07 0.97 -0.15 0.7 -0.54 C 1.01 -0.54 1.09 -0.76 1.09 -0.91 C 1.09 -1.12 0.92 -1.26 0.72 -1.26 C 0.54 -1.26 0.35 -1.14 0.35 -0.88 C 0.35 -0.26 1.03 0.13 1.82 0.13 C 2.73 0.13 3.36 -0.48 3.36 -1.13 C 3.36 -1.64 2.95 -2.16 2.23 -2.3 C 2.91 -2.55 3.16 -3.04 3.16 -3.45 C 3.16 -3.96 2.57 -4.34 1.83 -4.34 C 1.12 -4.34 0.56 -3.99 0.56 -3.46 C 0.56 -3.24 0.7 -3.13 0.9 -3.13 C 1.1 -3.13 1.23 -3.27 1.23 -3.45 C 1.23 -3.64 1.1 -3.79 0.9 -3.8 C 1.13 -4.08 1.57 -4.15 1.82 -4.15 C 2.11 -4.15 2.52 -4.01 2.52 -3.45 C 2.52 -3.17 2.44 -2.86 2.26 -2.67 C 2.05 -2.42 1.86 -2.41 1.54 -2.38 C 1.38 -2.36 1.36 -2.36 1.34 -2.36 C 1.32 -2.36 1.26 -2.35 1.26 -2.27 C 1.26 -2.19 1.32 -2.19 1.44 -2.19 Z M 1.79 -2.19'
+
+
+def gate_math_json(stage=None):
+    """GATE_MATH as JavaScript-safe JSON; for stage 3, eq4 reads G_3."""
+    data = zlib.decompress(base64.b64decode(GATE_MATH)).decode()
+    if stage_number(stage) == "3":
+        math_ = json.loads(data)
+        width, height, svg, alt = math_["eq4"]
+        svg, swapped = re.subn(r'(<g id="' + GATE_MATH_SUB4_GLYPH + r'"><path d=")[^"]*(")',
+                               lambda m: m.group(1) + GATE_MATH_SUB3_PATH + m.group(2), svg, count=1)
+        if swapped:
+            math_["eq4"] = [width, height, svg, alt.replace("G_4", "G_3")]
+        data = json.dumps(math_)
+    return data.replace("<", "\\u003c")
+
+
 REPORT_HTML = r'''<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Explanation Report</title>
 <style>
-:root{color-scheme:light;--ink:#172b3c;--muted:#657382;--line:#dce3e8;--paper:#fff;--bg:#f3f5f6;--well:#e9edf0;--accent:#146b67;--accent-soft:#e6f3f0;--temporal:#4b4fc4;--temporal-soft:#ecedfb;--position:#c48a1c;--warm:#e3a144;--shadow:0 8px 28px #172b3c0a}
+:root{color-scheme:light;--ink:#172b3c;--muted:#657382;--line:#dce3e8;--paper:#fff;--bg:#f3f5f6;--well:#e9edf0;--accent:#1f5fa8;--accent-soft:#e8f0f9;--temporal:#b85a08;--temporal-soft:#fcefe2;--position:#2f7d3b;--warm:#e3a144;--shadow:0 8px 28px #172b3c0a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 button,select{font:inherit;color:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.4}button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #359eac;outline-offset:2px}[hidden]{display:none!important}
 .page{max-width:1700px;margin:0 auto;padding:26px 30px 48px}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:10px;font-weight:750;color:var(--accent);margin:0}
@@ -3612,23 +4035,23 @@ header{display:flex;justify-content:space-between;gap:24px;align-items:center;ma
 .panel-well{background:var(--well);border-radius:12px;padding:14px 16px;min-width:0}.panel-well>.head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:10px}.panel-well>.head p{font-size:11px;color:var(--muted)}
 .anchor-strip{display:flex;gap:10px;overflow-x:auto;padding:2px 2px 8px;scroll-snap-type:x proximity}.anchor-card{flex:0 0 128px;scroll-snap-align:start;background:white;border:1px solid var(--line);padding:8px;border-radius:10px;text-align:left;transition:background .15s,border .15s}.anchor-card:hover,.anchor-card.is-hover{border-color:#7da4a1;background:#f6fbfa}.anchor-card.is-active{border:2px solid var(--accent);padding:7px;background:#f0f8f6}.anchor-card img{display:block;width:100%;height:72px;object-fit:cover;background:#edf0f2;border-radius:5px;margin-bottom:7px}.anchor-title{display:flex;justify-content:space-between;gap:5px;align-items:center;font-size:12px;font-weight:700}.anchor-score{font-size:10px;color:var(--accent);font-weight:650}.anchor-card small{display:block;margin-top:2px;font-size:10px;color:var(--muted)}
 .topk{padding:14px 16px}.topk h2{font-size:17px;margin-bottom:12px}.topk-group{margin-bottom:14px}.topk-group h3{font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin-bottom:7px;font-weight:700}.pill-row{display:flex;flex-wrap:wrap;gap:8px}
-.proto-chip{display:inline-flex;flex-direction:column;align-items:center;min-width:56px;padding:7px 10px 5px;border-radius:8px;border:1.5px solid #c9d8d4;background:#f4faf8;color:#1f5f55;font-size:19px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}.proto-chip small{font-size:9px;font-weight:550;color:var(--muted);margin-top:3px}.proto-chip.temporal{border-color:#cdcff1;background:#f6f6fe;color:#3b3fa6}.proto-chip.selected{background:var(--accent);border-color:var(--accent);color:white}.proto-chip.temporal.selected{background:var(--temporal);border-color:var(--temporal)}.proto-chip.selected small{color:#ffffffc8}.topk-note{font-size:10px;color:var(--muted);line-height:1.5}
+.proto-chip{display:inline-flex;flex-direction:column;align-items:center;min-width:56px;padding:7px 10px 5px;border-radius:8px;border:1.5px solid #c6d6e8;background:#f4f8fc;color:#1f5fa8;font-size:19px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}.proto-chip small{font-size:9px;font-weight:550;color:var(--muted);margin-top:3px}.proto-chip.temporal{border-color:#efd0b3;background:#fef8f2;color:#a04e07}.proto-chip.selected{background:var(--accent);border-color:var(--accent);color:white}.proto-chip.temporal.selected{background:var(--temporal);border-color:var(--temporal)}.proto-chip.selected small{color:#ffffffc8}.topk-note{font-size:10px;color:var(--muted);line-height:1.5}
 .selection-prompt{margin-top:16px;border:1px dashed #bdccd2;border-radius:10px;padding:22px;text-align:center;color:var(--muted);background:#ffffff66;font-size:13px}
 /* detail */
-.detail{margin-top:18px;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);grid-template-areas:"head head" "vevidence vpattern" "tevidence tpattern" "weights weights" "explain explain";gap:16px;scroll-margin-top:16px}
+.detail{margin-top:18px;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);grid-template-areas:"head head" "explain explain" "vevidence vpattern" "tevidence tpattern" "weights weights";gap:16px;scroll-margin-top:16px}
 .visual-evidence{grid-area:vevidence}.temporal-evidence{grid-area:tevidence}#visual-pattern{grid-area:vpattern}#temporal-pattern{grid-area:tpattern}
 .detail-header{grid-area:head;display:flex;align-items:center;justify-content:space-between;gap:18px;padding:12px 16px}.detail-ident{display:flex;align-items:center;gap:12px;min-width:0}.detail-ident img{width:46px;height:46px;object-fit:cover;background:#eef1f3;border-radius:6px}.detail-ident p{font-size:11px;color:var(--muted);margin-top:2px}.controls{display:flex;align-items:center;gap:7px}.btn{border:1px solid var(--line);background:white;border-radius:7px;min-height:30px;padding:4px 10px;font-size:12px}.btn:hover:not(:disabled){background:#f3f7f7;border-color:#a5bcbb}
 
 .evidence-head{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 14px 4px}.evidence-head p{font-size:10px;color:var(--muted)}.evidence-head select{font-size:11px;padding:4px 7px;border:1px solid var(--line);background:white;border-radius:6px}
 .badge{display:inline-flex;align-items:center;gap:5px;font-size:10px;font-weight:700;border-radius:5px;padding:2px 7px;background:var(--accent-soft);color:var(--accent)}.badge.temporal{background:var(--temporal-soft);color:var(--temporal)}
 .card-row{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(118px,150px);justify-content:start;gap:9px;overflow-x:auto;padding:10px 14px 14px}
-.mcard{border:1px solid var(--line);border-radius:8px;background:white;min-width:0;overflow:hidden;display:flex;flex-direction:column}.mcard.anchor{border-color:#79aaa1;box-shadow:inset 0 3px 0 var(--accent)}.temporal-evidence .mcard.anchor{border-color:#9ea1e3;box-shadow:inset 0 3px 0 var(--temporal)}
+.mcard{border:1px solid var(--line);border-radius:8px;background:white;min-width:0;overflow:hidden;display:flex;flex-direction:column}.mcard.anchor{border-color:#86a9d0;box-shadow:inset 0 3px 0 var(--accent)}.temporal-evidence .mcard.anchor{border-color:#e0a878;box-shadow:inset 0 3px 0 var(--temporal)}
 .mhead{display:flex;justify-content:space-between;gap:4px;padding:6px 7px;font-size:10px;font-weight:650;align-items:center}.tag{font-size:8px;font-weight:600;color:#687583;background:#eef1f4;border-radius:4px;padding:1px 4px}.tag.salient{color:#146b67;background:#e2f1ed}
 .mcrop{display:block;width:100%;aspect-ratio:1;object-fit:cover;background:#edf0f2}.context{position:relative;margin:5px 5px 0;background:#111820;border-radius:3px;overflow:hidden}.context>img{display:block;width:100%;height:auto}.context-box{position:absolute;border:1.5px solid #ffc264}
 .clip{display:block;width:100%;background-color:#edf0f2;background-repeat:no-repeat;background-position:100% 0}
 .vtabs{display:flex;gap:4px;padding:3px;background:var(--well);border-radius:9px;flex-wrap:wrap}.vtab{border:0;background:transparent;border-radius:7px;padding:5px 11px;font-size:12px;font-weight:650;color:var(--muted);display:flex;flex-direction:column;align-items:center;line-height:1.15;min-width:64px}.vtab small{font-size:9.5px;font-weight:550;opacity:.85}.vtab:hover:not(.is-active){background:#ffffffa6;color:var(--ink)}.vtab.is-active{background:white;color:var(--accent);box-shadow:0 1px 3px #172b3c24}
 .proto-chip.clickable{cursor:pointer}.proto-chip.clickable:hover:not(.selected){border-color:var(--accent)}
-.play-btn{font-weight:650;color:var(--temporal);border-color:#cdcff1;white-space:nowrap}.play-btn:hover:not(:disabled){background:var(--temporal-soft);border-color:#9ea1e3}
+.play-btn{font-weight:650;color:var(--temporal);border-color:#efd0b3;white-space:nowrap}.play-btn:hover:not(:disabled){background:var(--temporal-soft);border-color:#e0a878}
 .speedbar{position:relative;margin:4px 0 4px}.sb-ramp{height:8px;border-radius:2px;border:1px solid #d3d9df}.sb-marker{position:absolute;top:9px;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:7px solid #172b3c;transform:translateX(-50%)}.sb-ends{display:flex;justify-content:space-between;font-size:8.5px;color:#8a97a5;margin-top:9px}.sb-label{font-size:9px;text-transform:uppercase;letter-spacing:.07em;font-weight:650;color:var(--muted)}
 .motion-pair{display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:2px 4px;background:white}.motion-pair img{display:block;width:100%;aspect-ratio:1;object-fit:contain;min-width:0}
 .mcap{padding:6px 7px 7px;font-size:10px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere}.mcap strong{display:block;color:#2d4556;font-weight:650;font-size:11px}
@@ -3643,19 +4066,64 @@ details.more{border-top:1px solid var(--line);font-size:10px;margin-top:auto}det
 .meter{height:6px;background:#e7ecef;border-radius:3px;overflow:hidden;margin-top:6px}.meter>span{display:block;height:100%;background:#64748b}
 .mini-rose{display:flex;justify-content:center;margin-top:6px}.mini-rose svg{width:84px;height:84px}
 .weights{grid-area:weights;padding:14px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}.weights h3{font-size:12px}.wbar{flex:1 1 300px;display:flex;height:26px;border-radius:6px;overflow:hidden;background:#dfe5e9}.wbar span{display:flex;align-items:center;justify-content:center;color:white;font-size:11px;font-weight:650;white-space:nowrap;overflow:hidden;min-width:0}.wlegend{display:flex;gap:12px;font-size:11px;color:var(--muted)}.wlegend .gate-note{color:var(--ink,#1f2a33);font-weight:600}.wlegend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+/* level-1 figure */
+.explain-body:has(>.fx){display:block;padding:20px 22px}.fx{--fx-visual:#1f5fa8;--fx-temporal:#b85a08;--fx-position:#2f7d3b;font-size:14px;line-height:1.45;color:#1b1e24}
+.fx-headline{font-size:24px;line-height:1.3;font-weight:650;letter-spacing:-.015em;max-width:980px;margin:0 0 16px;text-wrap:pretty}.fx-caution{background:#fdf0d5;color:#6f4700;border-radius:8px;padding:9px 12px;margin:0 0 16px;max-width:980px}
+.fx-main{position:relative;display:grid;grid-template-columns:minmax(0,1.62fr) minmax(330px,1fr);gap:20px 64px;align-items:start}.fx-links{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;z-index:2}
+.fx-frame{position:relative;line-height:0}.fx-frame img{display:block;width:100%;aspect-ratio:var(--fx-ratio);object-fit:fill;border-radius:6px}.fx-frame svg{position:absolute;inset:0;width:100%;height:100%;border-radius:6px}
+.fx-key{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 20px;margin-top:14px}.fx-key span{display:flex;gap:9px;align-items:center;min-width:0}.fx-key svg{flex:none}.fx-muted{color:#535a66;font-size:13px}.fx-key+.fx-muted{margin-top:12px;max-width:600px}
+.fx-cards{display:flex;flex-direction:column;gap:12px}.fx-card{border:2px solid var(--shade);border-radius:8px;background:white;padding:11px 14px;display:flex;flex-direction:column;gap:9px}.fx-card-head{display:flex;justify-content:space-between;gap:12px;align-items:baseline}.fx-card-head h3{font-size:16px;line-height:1.3;font-weight:650}.fx-card-head small{font-size:12.5px;font-weight:650;color:var(--src);white-space:nowrap}
+.fx-row{display:flex;align-items:center;gap:6px;min-width:0}.fx-row>.fx-tile{flex:1 1 0;max-width:92px}.fx-row:has(>p)>.fx-tile{flex:0 0 72px}.fx-row>p{flex:1;margin-left:6px}.fx-like{flex:0 0 54px;text-align:center;font-size:13px;line-height:1.2;font-weight:650;color:var(--src)}.fx-like svg{display:block;margin:2px auto 0}
+.fx-tile{position:relative;overflow:hidden;border-radius:4px;background:#e9edf0;min-width:0}.fx-tile>img{position:absolute;max-width:none}.fx-tile>i{position:absolute;border:2px solid #fff;outline:1.5px solid var(--src);box-sizing:border-box}.fx-tile>.fx-arrow{position:absolute;inset:0;width:100%;height:100%}.fx-tile.fx-clip{background-repeat:no-repeat}
+.fx-bar{display:flex;align-items:center;gap:12px}.fx-bar>div{flex:1;height:13px;border-radius:3px;background:#e6e8ec;overflow:hidden}.fx-bar>div>span{display:block;height:100%;background:var(--shade)}.fx-bar>b{width:38px;text-align:right;font-size:15px;font-weight:650;font-variant-numeric:tabular-nums}.fx-rest{padding:0 16px}
+.fx-link{align-self:flex-start;border:0;background:none;padding:0;font-size:12.5px;text-decoration:underline;text-underline-offset:2px;color:var(--src)}.fx-prior{display:flex;gap:12px;align-items:center}.fx-prior>.fx-frame{flex:0 0 130px}
+.fx-lower{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:22px 48px;border-top:1px solid #cfd3da;margin-top:22px;padding-top:18px}.fx-lower h3{font-size:17px;line-height:1.35;margin-bottom:10px}.fx-pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}.fx-pair figure{margin:0;min-width:0;display:flex;flex-direction:column;justify-content:flex-end}.fx-pair figcaption{font-weight:650;margin-bottom:5px}.fx-lower p{margin-top:9px}
+.fx-scale{display:flex;align-items:center;gap:9px;margin-top:9px}.fx-scale i{width:140px;height:9px;border-radius:2px;background:linear-gradient(90deg,#f5f1fa,#c9b3e2,#8a5fc0,#4a2186)}.fx-where{display:flex;gap:14px;align-items:center;margin-top:11px}.fx-where>.fx-frame{flex:0 0 42%}.fx-where p{margin:0}
+.fx-note{margin-top:16px}.fx-details{border-top:1px solid #cfd3da;margin-top:18px;padding-top:12px}.fx-details>summary{cursor:pointer;font-size:14px;font-weight:650;padding:4px 0}.fx-details>summary small{font-weight:400;color:#535a66;font-size:13px;margin-left:6px}.fx-details[open]>summary{margin-bottom:14px}
+@media screen and (max-width:1100px){.fx-main{gap:20px 36px}}@media screen and (max-width:900px){.fx-main,.fx-lower{grid-template-columns:minmax(0,1fr)}.fx-links{display:none}.fx-headline{font-size:20px}}@media screen and (max-width:520px){.fx-key{grid-template-columns:1fr}}
+/* how the gate is computed (level 2) */
+.gx{--v:#1f5fa8;--t:#b85a08;--p:#2f7d3b;font-size:14px;line-height:1.4;color:#1b1e24}.gx-next{font-size:20px;line-height:1.3;font-weight:650;color:#1b1e24;border-top:1px solid #cfd3da;margin:22px 0 12px;padding-top:16px}.gx h3{font-size:20px;line-height:1.3;margin:0 0 3px}.gx h4{margin:0;font-size:16px;line-height:1.3;font-weight:650;color:#1b1e24;text-transform:none;letter-spacing:0}.gx p{margin:0}.gx .gx-mut{color:#535a66;font-size:13px}
+.gx-steps,.gx-sum{display:grid;gap:14px;margin-top:14px}.gx-steps{grid-template-columns:repeat(3,minmax(0,1fr))}.gx-sum{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}.gx-card{background:white;border:1px solid #cfd3da;border-radius:8px;padding:13px 15px;display:flex;flex-direction:column;gap:10px;min-width:0}.gx-eq{margin-top:auto;border-top:1px solid #e3e6ea;padding-top:11px;min-height:58px;display:flex;align-items:center;justify-content:center}.gx-eq img{max-width:100%;object-fit:contain}
+.gx-m{display:inline-block;vertical-align:middle;margin:0 1px}.gx-ing{display:flex;align-items:center;gap:10px;background:#f3f5f7;border-radius:6px;padding:11px 10px}.gx-ing>span:first-child{width:32px;text-align:center;flex:none}.gx-ing>span:nth-child(2){flex:1}.gx-ing svg{flex:none}
+.gx-maps{display:flex;justify-content:space-between;gap:8px}.gx-maps>div:first-child{flex:1;display:flex;flex-direction:column;gap:7px;min-width:0}.gx-map{display:flex;align-items:center;gap:8px}.gx-map .fx-frame{flex:0 0 96px}.gx-map>div:last-child{min-width:0}.gx-map b{display:block;font-weight:650;line-height:1.2;color:var(--c)}.gx-soft{flex:0 0 88px;display:flex;flex-direction:column;gap:7px}.gx-soft b{display:block;font-size:12px;line-height:16px;font-weight:650;white-space:nowrap}.gx-bars{display:flex;justify-content:center;align-items:flex-end;gap:7px;height:34px;border-bottom:2px solid #9aa2ad}.gx-bars i{width:11px;background:#9aa2ad;border-radius:2px 2px 0 0}.gx-bars i:first-child{background:#16181d}.gx-abc{display:flex;justify-content:center;gap:7px;font-size:11.5px;line-height:14px;text-align:center}.gx-abc span{width:11px}
+.gx-wbar,.gx-gbar{display:flex;border-radius:5px;overflow:hidden;color:white;font-weight:650}.gx-wbar{height:38px;background:#e6e8ec}.gx-wbar span,.gx-gbar span{display:flex;align-items:center;justify-content:center;min-width:0;overflow:hidden;background:var(--c)}.gx-w{display:flex;align-items:center;gap:9px}.gx-w i{width:11px;height:11px;border-radius:2px;background:var(--c);flex:none}.gx-w>span:nth-child(2){width:46px;flex:none}.gx-w>span:nth-child(3){flex:1}.gx-w b{font-weight:650;font-variant-numeric:tabular-nums}
+.gx-head{display:flex;justify-content:space-between;align-items:center;gap:8px 18px;flex-wrap:wrap}.gx-head img{max-width:100%;object-fit:contain}.gx-terms{display:flex;gap:7px;align-items:stretch}.gx-terms>i{align-self:center;font-style:normal;font-size:19px;font-weight:650}.gx-term{flex:1 1 0;min-width:0;background:#f3f5f7;border-radius:6px;padding:10px}.gx-term>b{display:block;color:var(--c);font-weight:650;margin-bottom:6px;white-space:nowrap}.gx-prod{display:flex;justify-content:space-between;gap:3px;font-size:15px;line-height:20px;font-variant-numeric:tabular-nums}.gx-prod>span{text-align:center}.gx-prod small{display:block;height:18px;line-height:18px}.gx-prod strong{color:var(--c);font-weight:650}
+.gx-total{flex:0 0 124px;background:#1b1e24;color:white;border-radius:6px;padding:10px 12px}.gx-total b{display:block;font-weight:650}.gx-total strong{display:block;font-size:27px;line-height:34px;font-weight:650}.gx-total span{display:block;font-size:13px;line-height:17px}.gx-axis{position:relative;height:54px;margin-top:4px}.gx-axis.is-tight{height:72px}.gx-gbar{height:28px;border-radius:4px}.gx-axis>i{position:absolute;top:-4px;height:37px;width:3px;margin-left:-1.5px;background:#1b1e24;box-shadow:0 0 0 1px white}.gx-axis>span{position:absolute;top:35px;font-weight:650;white-space:nowrap}.gx-axis.is-tight>span.gx-this{top:53px}
+.gx-ex{display:grid;grid-template-columns:auto auto auto auto auto 1fr;gap:9px 8px;align-items:center}.gx-ex>b{font-weight:650;color:var(--c)}.gx-dots{display:flex;gap:3px}.gx-dots i{width:11px;height:15px;border-radius:2px;background:#e3e6ea}.gx-dots i.on{background:var(--c)}
+@media screen and (max-width:1220px){.gx-steps{grid-template-columns:repeat(auto-fit,minmax(310px,1fr))}.gx-sum{grid-template-columns:minmax(0,1fr)}}@media screen and (max-width:860px){.gx-terms{flex-wrap:wrap}.gx-term{flex:1 1 100%}.gx-prod{justify-content:flex-start;gap:12px}.gx-terms>i{display:none}.gx-total{flex:1 1 100%}.gx-gbar{font-size:11px}}
+/* printed pages (printReport): laid out off screen at a fixed width, then scaled to fit Letter and A4 */
+.print-root{position:absolute;left:-30000px;top:0;background:white;-webkit-print-color-adjust:exact;print-color-adjust:exact}.pp{position:relative;width:7.4in;height:10.1in;overflow:hidden;contain:strict;background:white}.pp-inner{position:absolute;left:0;top:0;transform-origin:0 0}
+.pp-head{display:flex;justify-content:space-between;gap:20px;align-items:baseline;border-bottom:1px solid #cfd3da;padding-bottom:8px;margin-bottom:16px;font-size:13px;color:#535a66}.pp-head b{font-size:15px;color:#1b1e24}
+.print-root .fx-main{grid-template-columns:minmax(0,1.5fr) minmax(330px,1fr);gap:20px 48px}.print-root .fx-lower{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:22px 36px}.print-root .fx-links{display:block}.print-root .fx-key{grid-template-columns:repeat(2,minmax(0,1fr))}.print-root .fx-headline{font-size:24px}.print-root .fx-link{display:none}
+.print-root .xp-scroll{overflow:visible}.print-root .xp-left{gap:9px}.print-root .xp-t th,.print-root .xp-t td{padding:2.5px 6px}.print-root .xp-thumb{width:56px}.print-root .xp-chip{padding:1px 7px 1px 2px}.print-root .xp-chip-img{width:24px;height:24px}.print-root .xp-ofig{float:left;grid-template-columns:1fr;width:170px;margin:0 14px 6px 0}.print-root .xp-others{display:flow-root}.print-root .xp-others>.xp-scroll{display:flow-root}.print-root .xp-oleg{font-size:10px;gap:3px}.print-root .xp-t td.xp-reason{min-width:210px;font-size:11px;line-height:1.35}
+.print-root .gx-steps{grid-template-columns:repeat(3,minmax(0,1fr))}.print-root .gx-sum{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}.print-root .gx-terms{flex-wrap:nowrap}.print-root .gx-term{flex:1 1 0}.print-root .gx-prod{justify-content:space-between;gap:2px;font-size:14px}.print-root .gx-terms{gap:5px}.print-root .gx-map b,.print-root .gx-term>b,.print-root .gx-w{font-size:13px}.print-root .gx-map b{letter-spacing:-.01em}.print-root .gx-map .fx-frame{flex-basis:80px}.print-root .gx-maps{gap:4px}.print-root .gx-map{gap:6px}.print-root .gx-soft{flex-basis:84px}.print-root .gx-soft b{font-size:11px}.print-root .gx-w{gap:6px}.print-root .gx-terms>i{display:block}.print-root .gx-total{flex:0 0 124px}
+@page{size:portrait;margin:.4in}
+@media print{body.is-printing{background:white}body.is-printing>main{display:none}body.is-printing>.print-root{position:static}.pp{break-after:page;break-inside:avoid}.pp:last-child{break-after:auto}}
 /* explanation */
-.explain{grid-area:explain;background:var(--well);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px;align-self:stretch}.explain-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}.explain-head h2{font-size:15px}.explain-head span{font-size:12px;font-weight:650;color:#2d4556}
+.explain{grid-area:explain;background:var(--well);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px;align-self:stretch}.explain-head{display:flex;justify-content:space-between;align-items:center;gap:8px}.explain-head .controls{gap:12px}.explain-head h2{font-size:15px}.explain-head span{font-size:12px;font-weight:650;color:#2d4556}
 .explain-body{background:white;border-radius:10px;border:1px solid var(--line);padding:14px 15px;flex:1;display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:13px 28px;align-items:start}.explain-body>.placeholder{grid-column:1/-1}.ex-section h4{margin:0 0 5px;font-size:10px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted)}.ex-section p{font-size:12px;line-height:1.6}.ex-section .strong{font-weight:650;color:#174942;font-size:13px}
 .ex-head,.ex-wide,.ex-path,.ex-inputs{grid-column:1/-1}.ex-head{display:flex;flex-direction:column;gap:6px;align-items:flex-start}.ex-summary{font-size:13.5px;line-height:1.55;color:#1d2b36}
 .ex-verdict{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.02em}.ex-explained{background:#dff3e8;color:#17603a}.ex-partial{background:#fdf0d5;color:#8a5a00}.ex-earlier,.ex-none{background:#f9e0e0;color:#8a1f1f}
-.ex-prose p{font-size:13px;line-height:1.6;margin-bottom:7px;max-width:980px}.ex-maps{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}.cmp{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:18px 26px;align-items:start;margin-top:6px}@media (max-width:980px){.cmp{grid-template-columns:1fr}}.cmp-left{display:flex;flex-direction:column;gap:16px}.cmp-table{margin:0;border-top:3px solid var(--src);padding-top:6px}.cmp-table-title{font-size:12.5px;font-weight:700;color:var(--src);margin-bottom:6px}.cmp-scroll{overflow-x:auto}.cmp-table table{width:100%;border-collapse:collapse;font-size:12px}.cmp-table th,.cmp-table td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.cmp-table thead th{font-size:10.5px;color:var(--muted);font-weight:650}.cmp-table tbody th{text-align:left;font-weight:500;color:#2d4556;white-space:normal;cursor:help;min-width:118px}.cmp-table td.is-this{font-weight:700;color:#1d2b36;background:#f3f7f6}.cmp-table tr.is-total th,.cmp-table tr.is-total td{font-weight:700;border-top:2px solid var(--line)}.cmp-table td.is-lines{text-align:left;font-size:11px;line-height:1.5;vertical-align:top}.cmp-factor{margin:10px 0 0}.cmp-fgrid{position:absolute;inset:0;display:grid}.cmp-fcell{opacity:.62;box-sizing:border-box;border:.5px solid rgba(255,255,255,.25)}.cmp-fcell.is-self{opacity:1;border:2px solid white;box-shadow:0 0 0 1px #000,inset 0 0 0 1px #000}.cmp-fbody{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:12px;align-items:start}.cmp-flegend{display:flex;flex-direction:column;gap:8px;font-size:11.5px;color:#2d4556}.cmp-fitem{display:flex;gap:7px;align-items:flex-start;line-height:1.4}.cmp-fitem b{display:block;font-weight:650;color:#1d2b36}.cmp-fitem span{color:#4a5a66}.cmp-fitem i{flex:none;width:11px;height:11px;border-radius:2px;margin-top:3px}.cmp-right{display:flex;flex-direction:column;gap:6px}.cmp-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.cmp-map{margin:0;border:1px solid var(--line);border-top:3px solid var(--src,#174942);border-radius:7px;padding:5px;background:white}.cmp-map.is-explained{box-shadow:0 0 0 2px var(--src)}.cmp-map-title{font-size:11px;font-weight:700;color:var(--src,#174942);margin-bottom:4px}.cmp-formula{font-weight:500;color:var(--muted);margin-left:6px}.cmp-img{position:relative;line-height:0}.cmp-img img{width:100%;border-radius:4px}.cmp-mark{position:absolute;box-sizing:border-box}.cmp-this{border:2px solid white;box-shadow:0 0 0 1px #000,inset 0 0 0 1px #000}.cmp-ref{border:1.5px dashed #111}.cmp-ref b{position:absolute;top:-1px;left:-1px;font-size:9px;line-height:1;padding:1px 3px;background:#111;color:white;border-radius:0 0 3px 0}.cmp-value{font-size:11px;color:#2d4556;margin-top:4px;font-weight:650}.cmp-note{font-size:11px;line-height:1.45;color:#4a5a66;margin-top:3px}.cmp-legend{font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:6px}.cmp-sum{text-align:center;font-size:11.5px;color:var(--muted);padding:2px 0}.cmp-big .cmp-map-title{font-size:12px}.cmp-big .cmp-note{font-size:12px}.ex-maps img{max-width:100%;border:1px solid var(--line);border-radius:6px;background:white}
+.ex-prose p{font-size:13px;line-height:1.6;margin-bottom:7px;max-width:980px}.ex-maps{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}.ex-row{grid-column:1/-1;display:grid;gap:18px 30px;align-items:start}.ex-row-top{grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}.ex-row-why{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);margin-top:6px}@media (max-width:980px){.ex-row-top,.ex-row-why{grid-template-columns:1fr}}.cmp{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:18px 26px;align-items:start;margin-top:6px}@media (max-width:980px){.cmp{grid-template-columns:1fr}}.cmp-left{display:flex;flex-direction:column;gap:16px}.cmp-table{margin:0;border-top:3px solid var(--src);padding-top:6px}.cmp-table-title{font-size:12.5px;font-weight:700;color:var(--src);margin-bottom:6px}.cmp-intro{background:#f3f7f6;border-radius:7px;padding:8px 11px;margin:2px 0 10px}.cmp-intro h6{margin:0 0 4px;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:#4a5a66}.cmp-intro p{font-size:12.5px;line-height:1.55;color:#1d2b36;margin:3px 0 0}.cmp-scroll{overflow-x:auto}.cmp-table table{width:100%;border-collapse:collapse;font-size:12px}.cmp-table th,.cmp-table td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.cmp-table thead th{font-size:10.5px;color:var(--muted);font-weight:650}.cmp-table tbody th{text-align:left;font-weight:500;color:#2d4556;white-space:normal;cursor:help;min-width:118px}.cmp-table td.is-this{font-weight:700;color:#1d2b36;background:#f3f7f6}.cmp-table tr.is-total th,.cmp-table tr.is-total td{font-weight:700;border-top:2px solid var(--line)}.cmp-table td.is-lines{text-align:left;font-size:11px;line-height:1.5;vertical-align:top}.cmp-factor{margin:0}.cmp-fgrid{position:absolute;inset:0;display:grid}.cmp-fcell{opacity:.62;box-sizing:border-box;border:.5px solid rgba(255,255,255,.25)}.cmp-fcell.is-self{opacity:1;border:2px solid white;box-shadow:0 0 0 1px #000,inset 0 0 0 1px #000}.cmp-fbody{display:flex;flex-direction:column;gap:10px}.cmp-flegend{display:flex;flex-direction:column;gap:8px;font-size:11.5px;color:#2d4556}.cmp-fitem{display:flex;gap:7px;align-items:flex-start;line-height:1.4}.cmp-fitem b{display:block;font-weight:650;color:#1d2b36}.cmp-fitem span{color:#4a5a66}.cmp-fitem i{flex:none;width:11px;height:11px;border-radius:2px;margin-top:3px}.cmp-right{display:flex;flex-direction:column;gap:6px}.cmp-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.cmp-map{margin:0;border:1px solid var(--line);border-top:3px solid var(--src,#174942);border-radius:7px;padding:5px;background:white}.cmp-map.is-explained{box-shadow:0 0 0 2px var(--src)}.cmp-map-title{font-size:11px;font-weight:700;color:var(--src,#174942);margin-bottom:4px}.cmp-formula{font-weight:500;color:var(--muted);margin-left:6px}.cmp-img{position:relative;line-height:0}.cmp-img img{width:100%;border-radius:4px}.cmp-mark{position:absolute;box-sizing:border-box}.cmp-this{border:2px solid white;box-shadow:0 0 0 1px #000,inset 0 0 0 1px #000}.cmp-ref{border:1.5px dashed #111}.cmp-ref b{position:absolute;top:-1px;left:-1px;font-size:9px;line-height:1;padding:1px 3px;background:#111;color:white;border-radius:0 0 3px 0}.cmp-value{font-size:11px;color:#2d4556;margin-top:4px;font-weight:650}.cmp-note{font-size:11px;line-height:1.45;color:#4a5a66;margin-top:3px}.cmp-legend{font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:6px}.cmp-sum{text-align:center;font-size:11.5px;color:var(--muted);padding:2px 0}.cmp-big .cmp-map-title{font-size:12px}.cmp-big .cmp-note{font-size:12px}.ex-maps img{max-width:100%;border:1px solid var(--line);border-radius:6px;background:white}
+.act-tile .act-map{margin:0}.act-box{border:2px solid white!important;box-shadow:0 0 0 1px #000}
+.explain-body:has(>.xp){display:block}.xp sub{font-size:.75em;line-height:0}
+.xp-left{display:flex;flex-direction:column;gap:14px;min-width:0}
+.xp h4{margin:0 0 6px;font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}.xp h5{margin:10px 0 6px;font-size:12px;color:#2d4556}
+.xp-path{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.xp-step{display:inline-flex;flex-direction:column;background:#f3f7f6;border:1px solid #d6e2df;border-radius:7px;padding:4px 9px}.xp-step small{font-size:9.5px;color:var(--muted)}.xp-step b{font-size:12.5px;color:#174942}.xp-arrow{color:var(--muted)}
+.xp-cov{font-size:12px;color:#2d4556}.xp-cov.is-flag{color:#8a1f1f;background:#fcecec;border-radius:6px;padding:6px 9px}.xp-small{font-size:11.5px;color:#4a5a66;line-height:1.5}
+.xp-sec{border-top:3px solid var(--src,#cfd6dc);padding-top:8px}.xp-src{color:var(--src)!important;font-size:11.5px!important}
+.xp-scroll{overflow-x:auto}table.xp-t{width:100%;border-collapse:collapse;font-size:12px}.xp-t th,.xp-t td{padding:5px 7px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}.xp-t thead th{font-size:10.5px;color:var(--muted);font-weight:650;white-space:normal}.xp-t tbody th{font-weight:550;color:#2d4556;cursor:help}.xp-t td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.xp-t tr.is-total td,.xp-t tr.is-total th{font-weight:700;border-top:2px solid var(--line)}.xp-t tr.is-this td{font-weight:650;background:#f3f7f6}.xp-t tr.xp-other td{color:var(--muted)}.xp-t td.xp-reason{min-width:260px;font-size:11.5px;line-height:1.45}
+.xp-thumb{width:96px;border-radius:4px;display:block}.xp-chip{display:inline-flex;align-items:center;gap:6px;border:1.5px solid var(--src);background:white;border-radius:7px;padding:3px 8px 3px 3px;font-weight:700;color:var(--src)}.xp-chip:disabled{opacity:.7;padding-left:8px}.xp-chip-img{width:34px;height:34px;object-fit:cover;border-radius:4px}
+.xp-ofig{display:grid;grid-template-columns:minmax(0,320px) 1fr;gap:12px;align-items:start;margin-bottom:8px}.cmp-fcell{transition:background .12s,opacity .12s,box-shadow .12s}.cmp-fgrid.is-hovering .cmp-fcell:not(.is-hot){opacity:.35}.cmp-fcell.is-hot{opacity:1!important;filter:brightness(1.35) saturate(1.3);box-shadow:inset 0 0 0 2.5px #fff,0 0 0 2px #1f6f8b,0 0 10px 3px rgba(255,255,255,.9);z-index:2;position:relative}.xp-otable tbody tr{cursor:default}.xp-otable tbody tr.is-hot td{background:#fff4dd}
+.xp-oleg{display:flex;flex-direction:column;gap:6px;font-size:11.5px;color:#2d4556}.xp-oleg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.xp-more summary{cursor:pointer;font-size:11.5px;color:#2d4556;margin-top:6px}
 .ex-path{font-size:11px;color:var(--muted)}.ex-inputs{border-top:1px solid var(--line);padding-top:8px}.ex-inputs summary{cursor:pointer;font-size:12px;font-weight:650;color:#2d4556}.ex-inputs-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:13px 28px;margin-top:10px}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-size:12px}.kv span:nth-child(odd){color:var(--muted)}.kv b{font-weight:650;font-variant-numeric:tabular-nums}
 table.scores{width:100%;border-collapse:collapse;font-size:12px}table.scores th,table.scores td{padding:5px 6px;border-bottom:1px solid #edf0f2;text-align:left}table.scores th{font-size:10px;color:var(--muted);font-weight:650}table.scores td.num{text-align:right;font-variant-numeric:tabular-nums}
 .na{color:#9aa6b1;font-style:italic;font-weight:400}tr.matched td{background:#f0f8f6;font-weight:650}tr.invalid td{color:#a3adb7}td .src{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:5px}.placeholder{border:1.5px dashed #c3ced6;border-radius:8px;padding:14px;color:var(--muted);font-size:12px;line-height:1.6;background:#fafbfc}
 .footer-note{font-size:10px;line-height:1.6;color:var(--muted);margin-top:22px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(max-width:1280px){.top-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.topk{grid-column:1/-1}}
-@media(max-width:900px){.page{padding:18px 14px 30px}.top-row,.paired{grid-template-columns:1fr}.detail{grid-template-columns:minmax(0,1fr);grid-template-areas:"head" "vevidence" "vpattern" "tevidence" "tpattern" "weights" "explain"}.metrics{grid-template-columns:1fr 1fr}header{align-items:flex-start}.detail-header{flex-wrap:wrap}}
+@media(max-width:900px){.page{padding:18px 14px 30px}.top-row,.paired{grid-template-columns:1fr}.detail{grid-template-columns:minmax(0,1fr);grid-template-areas:"head" "explain" "vevidence" "vpattern" "tevidence" "tpattern" "weights"}.metrics{grid-template-columns:1fr 1fr}header{align-items:flex-start}.detail-header{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style>
 </head>
@@ -3673,14 +4141,14 @@ table.scores{width:100%;border-collapse:collapse;font-size:12px}table.scores th,
 <div class="selection-prompt" id="selection-prompt">Select a salient patch above to open its evidence.</div>
 <section class="detail" id="detail-panel" aria-labelledby="detail-title" hidden>
  <div class="card detail-header"><div class="detail-ident"><img id="detail-crop" alt="Selected salient anchor"><div><h2 id="detail-title" tabindex="-1"></h2><p id="detail-meta"></p></div></div><div class="controls"><button class="btn" id="previous" aria-label="Previous salient patch">← Previous</button><button class="btn" id="next" aria-label="Next salient patch">Next →</button><button class="btn" id="close-panel" aria-label="Close patch detail">Close ×</button></div></div>
+ <aside class="explain" aria-label="Explanation"><div class="explain-head"><h2>Explanation</h2><div class="controls"><span id="llm-name"></span><button class="btn" id="print-report" type="button" title="Page 1: the figure. Page 2: how the gate is computed, then the tables (on a third page if they need the room). Choose &quot;Save as PDF&quot; in the print dialog.">Print PDF</button></div></div><div class="explain-body" id="explain-body"></div></aside>
   <article class="card visual-evidence"><div class="evidence-head"><div><h3>Anchor and visually similar patches <span class="badge" id="visual-badge"></span></h3><p id="visual-summary"></p></div><div class="vtabs" id="visual-tabs" role="tablist" aria-label="Top-3 visual prototypes"></div></div><div class="card-row" id="visual-row" role="tabpanel" aria-labelledby="visual-tabs"></div></article>
   <article class="card temporal-evidence"><div class="evidence-head"><div><h3>Anchor and temporally similar patches <span class="badge temporal" id="temporal-badge"></span></h3><p id="temporal-summary"></p></div><div class="controls"><button class="btn play-btn" id="play-clips" type="button" aria-label="Play all patch clips once">▶ Play clips</button></div></div><div class="card-row" id="temporal-row"></div></article>
   <article class="pattern-box" id="visual-pattern" aria-label="Common visual pattern"></article>
   <article class="pattern-box" id="temporal-pattern" aria-label="Common temporal pattern"></article>
  <section class="panel-well weights" aria-label="Category contributions at this patch"><h3>Category contributions at this patch</h3><div class="wbar" id="weight-bar"></div><div class="wlegend" id="weight-legend"></div></section>
- <aside class="explain" aria-label="Explanation"><div class="explain-head"><h2>Explanation</h2><span id="llm-name"></span></div><div class="explain-body" id="explain-body"></div></aside>
 </section>
-<p class="footer-note">Patch boxes locate cells of the stage-4 grid; their tokens can encode wider spatial and temporal context. Flow graphics are camera-relative residual motion in canvas pixels per frame, from cached optical flow (the arrow, compass and static-mass views of the temporal-cluster viewer). Arrow colours and the flow-magnitude bars share one white→red log-speed scale; the bar marker is the patch's mean speed for the default frame gap. Patch clips end on the target frame and play slowed down. The saliency overlay is normalized only for display.</p>
+<p class="footer-note">Patch boxes locate cells of the <span class="stage-name">stage-4</span> grid; their tokens can encode wider spatial and temporal context. Flow graphics are camera-relative residual motion in canvas pixels per frame, from cached optical flow (the arrow, compass and static-mass views of the temporal-cluster viewer). Arrow colours and the flow-magnitude bars share one white→red log-speed scale; the bar marker is the patch's mean speed for the default frame gap. Patch clips end on the target frame and play slowed down. The saliency overlay is normalized only for display.</p>
 <p id="selection-announcement" class="sr-only" aria-live="polite"></p>
 <noscript><p>Enable JavaScript to explore the saved evidence. The Markdown report contains the same results.</p></noscript>
 </main>
@@ -3688,6 +4156,9 @@ table.scores{width:100%;border-collapse:collapse;font-size:12px}table.scores th,
 <script>
 'use strict';
 const REPORT=JSON.parse(document.getElementById('report-data').textContent);
+// The decoder stage this report explains: 'stage4' (default) or 'stage3'.
+const STAGE=REPORT.stage||'stage4',SN=STAGE.replace('stage',''),SL=`stage-${SN}`,SLC=`Stage-${SN}`;
+document.querySelectorAll('.stage-name').forEach(e=>{e.textContent=SL;});
 const $=id=>document.getElementById(id),anchors=REPORT.anchors;
 let selected=-1,returnFocus=null,gap=null,vtab=0;
 /* The selected top-3 visual prototype tab of the current patch. */
@@ -3767,9 +4238,15 @@ function renderVisual(){
   const cap=make('div','mcap');cap.append(make('strong','',frameIdentity(node)));
   const d=tab.pattern_analysis.patches[index+1];if(d&&d.support!=='unknown')cap.append(make('span',`support ${d.support}`,d.support==='supporting'?'Supporting':'Non-supporting'));
   card.append(cap);llmNotes(card,d,tab.lowlevel?.patch_labels?.[index+1]);row.append(card);
+  if(isA){const t=activationTile('visual',tab.prototype_id,entry.anchor);if(t)row.append(t);}
  }
  if(!tab.matches.length)row.append(make('p','empty','No visual matches passed the retrieval thresholds for this concept.'));
 }
+/* Where a concept fires in this frame: its activation a_ij over the frame, this patch boxed. */
+function activationTile(source,pid,node){const file=(REPORT.activation_maps||{})[`${source}:${pid}`];if(!file)return null;
+ const name=`${source==='visual'?'P':'T'}${pid}`,card=make('article','mcard act-tile'),h=make('div','mhead');h.append(make('span','',`Where ${name} fires`));card.append(h);
+ const f=make('div','context act-map');const img=image(file,`Activation of ${name} over this frame`);const m=make('span','context-box act-box');geometry(m,node);f.append(img,m);card.append(f);
+ const cap=make('div','mcap');cap.append(make('strong','',`Activation a of ${name}`),make('div','','in this frame; the white box is this patch'));card.append(cap);return card;}
 function motionText(m){if(!m)return 'Motion unavailable';if(m.role==='invalid')return 'Unreliable flow';if(m.role==='static')return 'Mostly static';return m.direction||'Mixed directions';}
 /* ---------- flow speed colour bar (same white->red stops as the arrows) ---------- */
 const FLOW_STOPS=REPORT.flow_color_stops||[[0,'#ffffff'],[1,'#a50f15']];
@@ -3827,6 +4304,7 @@ function renderTemporal(){
  // Only a caveat remains here: shown when the arrows come from the CPU Farneback fallback.
  $('temporal-summary').textContent=[t.anchor.flow,...t.matches.map(m=>m.flow)].some(f=>f&&f.approximate)?'Arrows from CPU Farneback (approximate)':'';
  row.append(flowCard('Anchor',true,entry.anchor.crop_file,t.anchor.flow,t.anchor.motion,[frameIdentity(entry.anchor),`static ${percent(t.anchor.motion?.static_fraction??0)}`],entry.anchor,REPORT.frame_file,t.anchor.clip));
+ {const tile=activationTile('temporal',t.prototype_id,entry.anchor);if(tile)row.append(tile);}
  t.matches.forEach((m,i)=>row.append(flowCard(`Match ${i+1}`,false,m.crop_file,m.flow,m.motion,[frameIdentity(m)],m,m.frame_file,m.clip)));
  if(!t.matches.length)row.append(make('p','empty','No temporal matches from other videos.'));
  stopClips();
@@ -3844,15 +4322,15 @@ function rose(hist,color){
   const t=el('text',{x:60+54*Math.cos(a),y:60+54*Math.sin(a)+3,'text-anchor':'middle','font-size':8,'font-weight':600,fill:'#5b6b7c'});t.textContent=COMPASS[i];});
  return svg;
 }
-function arrowGlyph(bin){const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('width','20');svg.setAttribute('height','20');const p=document.createElementNS(ns,'path');p.setAttribute('d','M4 10.5h11V6l6 6-6 6v-4.5H4z');p.setAttribute('fill','#4b4fc4');p.setAttribute('transform',`rotate(${bin*45} 12 12)`);svg.append(p);return svg;}
+function arrowGlyph(bin){const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('width','20');svg.setAttribute('height','20');const p=document.createElementNS(ns,'path');p.setAttribute('d','M4 10.5h11V6l6 6-6 6v-4.5H4z');p.setAttribute('fill','#b85a08');p.setAttribute('transform',`rotate(${bin*45} 12 12)`);svg.append(p);return svg;}
 function metric(label,value,sub,extra){const m=make('div','metric');m.append(make('div','label',label));const v=make('div','value');if(value instanceof Node)v.append(value);else v.textContent=value;m.append(v);if(sub)m.append(make('div','sub',sub));if(extra)m.append(extra);return m;}
 function renderVisualPattern(entry){
  const vp=$('visual-pattern'),tab=currentTab(entry)||{matches:[],pattern_analysis:{patches:[]},lowlevel:{}},a=tab.pattern_analysis;vp.replaceChildren();
  const vh=make('h3','','Common visual pattern');vh.append(make('span','badge',tab.prototype_id==null?'—':`Prototype P${tab.prototype_id}`));vp.append(vh);
- vp.append(make('div','card-note',`Mean anchor-to-member visual similarity ${num(tab.mean_similarity)??'unavailable'}`));
+ {const n=make('div','card-note',`Mean anchor-to-member visual similarity ${num(tab.mean_similarity)??'unavailable'} (scale 0–3)`);n.title=`Sum of three similarities to the anchor, averaged over the concept's members: ${SL} feature cosine + (1 − RGB mean absolute error) + RGB structure cosine. 3 = identical.`;vp.append(n);vp.append(make('div','card-note',`= ${SL} feature cosine + (1 − RGB mean abs. error) + RGB structure cosine; 3 = identical`));}
  const title=make('div','pattern-title');title.append(a.title?document.createTextNode(a.title):na(String(tab.query_status||'').startsWith('skipped')?'Not described: too few matches for an LLM query':'Visual pattern title pending (LLM)'));vp.append(title);
  const desc=make('p','pattern-desc');desc.append(a.description?document.createTextNode(a.description):na(tab.analysis_text&&!a.available?tab.analysis_text.slice(0,240):'Description pending'));vp.append(desc);
- if(a.semantic_similarity){const sem=make('p','pattern-desc');sem.style.marginTop='8px';const b=make('b','','Semantic similarity: ');sem.append(b,document.createTextNode(a.semantic_similarity));vp.append(sem);}
+ if(a.semantic_similarity){const sem=make('p','pattern-desc');sem.style.marginTop='8px';const none=/^\s*(none|no|n\/a)\b/i.test(a.semantic_similarity);const b=make('b','','Semantic similarity: ');sem.append(b,none?na('No shared semantic category'):document.createTextNode(a.semantic_similarity));vp.append(sem);}
  const ll=tab.lowlevel||{};const mh=make('div','measured');mh.append(make('h4','','Measured low-level similarities'));
  if(!ll.available)mh.append(na(ll.reason||'Not computed for this report'));
  else if((!ll.statements||!ll.statements.length)&&!ll.paragraph)mh.append(make('p','card-note','None beyond chance: no colour, contrast, structure or texture attribute is shared by most of these patches.'));
@@ -3871,12 +4349,12 @@ function renderPatterns(entry){
  const grid=make('div','metrics');
  {const m=metric('Temporal magnitude','','mean over the concept\'s members');m.querySelector('.value').replaceWith(speedBar(g.speed_mean,`Concept T${t.prototype_id} mean speed (± ${num(g.speed_std,2)}, median ${num(g.speed_median,2)})`));grid.append(m);}
  const dir=document.createDocumentFragment();if(g.dominant_bin!=null){dir.append(arrowGlyph(g.dominant_bin));dir.append(document.createTextNode(g.direction));}else dir.append(na('Mixed'));
- const miniRose=make('div','mini-rose');miniRose.append(rose(g.direction_histogram,'#4b4fc4'));
+ const miniRose=make('div','mini-rose');miniRose.append(rose(g.direction_histogram,'#b85a08'));
  grid.append(metric('Direction change',dir,'',miniRose));
  const meter=make('div','meter'),bar=make('span');bar.style.width=`${100*g.static_fraction_mean}%`;meter.append(bar);
  grid.append(metric('Static mass',percent(g.static_fraction_mean),'valid pixels below motion threshold',meter));tp.append(grid);
 }
-const SOURCE_COLORS={visual:'#146b67',temporal:'#4b4fc4',position:'#c48a1c'};
+const SOURCE_COLORS={visual:'#1f5fa8',temporal:'#b85a08',position:'#2f7d3b'};
 /* Category contributions (w_c·M_c) at the patch, from the same data as the Explanation panel. */
 function contributionInfo(entry){const c=entry.category_contributions;return c&&c.available&&c.shares?c:null;}
 function weightValues(entry){const c=contributionInfo(entry);return c?c.shares:null;}
@@ -3890,68 +4368,270 @@ function renderWeights(entry){
   if(has&&share>0){const s=make('span','',share>.08?`${label} ${percent(share)}`:'');s.style.width=`${100*share}%`;s.style.background=SOURCE_COLORS[k]||'#64748b';s.title=`${label}: ${percent(share)} of this patch's saliency`;bar.append(s);}
   const l=make('span');const i=make('i');i.style.background=has?(SOURCE_COLORS[k]||'#64748b'):'#cfd6dc';
   l.append(i,document.createTextNode(has?`${label} ${percent(share)}`:`${label} n/a`));if(!has)l.title='Not in the model output';legend.append(l);}
- const g=entry.gate;if(g&&g.available&&g.value!=null){const t=make('span','gate-note',`Stage-4 gate ${g.value.toFixed(2)}× frame average (rank ${g.rank}/${g.out_of})`);t.title='Absolute gate: the source terms add up to it; 1.0 = frame average';legend.append(t);}
+ const g=entry.gate;if(g&&g.available&&g.value!=null){const t=make('span','gate-note',`${SLC} gate ${g.value.toFixed(2)}× frame average (rank ${g.rank}/${g.out_of})`);t.title='Absolute gate: the source terms add up to it; 1.0 = frame average';legend.append(t);}
  if(w.kind&&w.kind!=='contribution'){const n=make('span','na',w.kind==='weight'?'category weights only (contributions not in the model output)':'derived from concept priorities');legend.append(n);}
 }
-/* ---------- explanation placeholder ---------- */
-function exSection(title,...children){const s=make('section','ex-section');s.append(make('h4','',title),...children);return s;}
-function scoreCell(item){const td=make('td','num');if(item&&item.available&&item.value!=null){td.textContent=num(item.value,4);td.title=item.scope||'';}else td.append(na('—'));return td;}
-/* "Why this patch is salient" (explanation_flow_chart.comparison_view): factor tables on the left,
-   contribution maps and their sum on the right; this patch, the typical patch (T) and the peak (P)
-   are marked on every map and named in every table. */
-function cmpMarks(box,v){const [gh,gw]=v.grid;
- for(const [tag,cell] of Object.entries(v.marks)){const m=make('span',tag==='this'?'cmp-mark cmp-this':'cmp-mark cmp-ref');
-  Object.assign(m.style,{left:`${100*cell[1]/gw}%`,top:`${100*cell[0]/gh}%`,width:`${100/gw}%`,height:`${100/gh}%`});
-  if(tag!=='this'){const b=make('b','',tag==='typical'?'T':'P');m.append(b);}box.append(m);}}
-function cmpMap(card,v,big){const f=make('figure',`cmp-map${card.highlight?' is-explained':''}${big?' cmp-big':''}`);
- if(card.colour)f.style.setProperty('--src',card.colour);
- const t=make('figcaption','cmp-map-title',card.title);if(card.formula)t.append(make('span','cmp-formula',card.formula));
- const box=make('div','cmp-img');const img=make('img');img.src=card.image;img.alt=card.title;img.loading='lazy';box.append(img);cmpMarks(box,v);
- f.append(t,box);if(card.value)f.append(make('div','cmp-value',`this patch: ${card.value}`));
- if(card.note)f.append(make('p','cmp-note',card.note));for(const l of card.lines||[])f.append(make('p','cmp-note',l));return f;}
-/* Dominant-factor map: each cell coloured by the factor that most separates it from this patch. */
-function factorMap(fm,v){const f=make('figure','cmp-factor');f.append(make('figcaption','cmp-map-title',fm.title));
- const colour=Object.fromEntries(fm.legend.map(l=>[l.key,l.colour]));
- const box=make('div','cmp-img');const img=make('img');img.src=v.frame;img.alt='Frame';box.append(img);
- const grid=make('div','cmp-fgrid');const [gh,gw]=v.grid;grid.style.gridTemplateColumns=`repeat(${gw},1fr)`;grid.style.gridTemplateRows=`repeat(${gh},1fr)`;
- for(const row of fm.cells)for(const k of row){const c=make('span','cmp-fcell'+(k==='self'?' is-self':''));
-  if(k&&k!=='self')c.style.background=colour[k]||'transparent';grid.append(c);}
- box.append(grid);const leg=make('div','cmp-flegend');
- for(const l of fm.legend){const s=make('div','cmp-fitem');const i=make('i');i.style.background=l.colour;const txt=make('div');txt.append(make('b','',`${l.label} (${l.count})`));if(l.description)txt.append(make('span','',l.description));s.append(i,txt);leg.append(s);}
- const body=make('div','cmp-fbody');body.append(box,leg);f.append(body);return f;}
-function comparisonView(v){
- const wrap=make('div','cmp'),left=make('div','cmp-left'),right=make('div','cmp-right');
- for(const tb of v.tables){const f=make('figure','cmp-table');f.style.setProperty('--src',tb.colour);
-  f.append(make('figcaption','cmp-table-title',tb.title));
-  const table=make('table'),head=make('tr');head.append(make('th',''));for(const c of tb.columns)head.append(make('th','',c));
-  const thead=make('thead');thead.append(head);const body=make('tbody');
-  for(const row of tb.rows){const tr=make('tr',row.total?'is-total':'');const th=make('th','',row.label);th.title=row.why||'';tr.append(th);
-   row.values.forEach((x,i)=>{const td=make('td',(i===0?'is-this':'')+(row.lines?' is-lines':''));if(Array.isArray(x))x.forEach(l=>td.append(make('div','',l)));else td.textContent=x;tr.append(td);});body.append(tr);}
-  table.append(thead,body);const sc=make('div','cmp-scroll');sc.append(table);f.append(sc);if(tb.factor_map)f.append(factorMap(tb.factor_map,v));left.append(f);}
- if(!v.tables.length)left.append(make('p','cmp-note','No concept source carries a large share of this patch; see the position map.'));
- const row=make('div','cmp-row');for(const card of v.maps)row.append(cmpMap(card,v,false));right.append(row);
- if(v.combined){right.append(make('div','cmp-sum','＝ sum of the three maps'));right.append(cmpMap(v.combined,v,true));}
- wrap.append(left,right);const out=make('div','');out.append(wrap,make('p','cmp-legend',v.legend));return out;}
+/* ---------- explanation: level-1 figure, then the fixed template under a collapsible ---------- */
+let numbersOpen=false,linkObserver=null;
+const SVGNS='http://www.w3.org/2000/svg';
+/* Shades (and dashes) tell several concepts of one source apart. */
+const FX_SHADES={visual:['#1f5fa8','#0a2a52','#4f93da'],temporal:['#c8620a','#6f3503','#ee9a45'],position:['#2f7d3b']};
+const FX_DASH=['','9 5','2 5'];
+const FX_KIND={visual:'What it looks like',temporal:'How it moves',position:'Where it is'};
+const svgEl=(tag,attrs)=>{const e=document.createElementNS(SVGNS,tag);for(const k in attrs)if(attrs[k]!=='')e.setAttribute(k,attrs[k]);return e;};
+const fxShade=t=>(FX_SHADES[t.source]||['#5d6470'])[Math.min(t.shade||0,(FX_SHADES[t.source]||[0]).length-1)];
+const clipSafe=url=>`url("${String(url).replace(/["\\]/g,encodeURIComponent)}")`;
+/* The frame with an SVG overlay in stage-4 cell units; `draw` adds the marks. */
+function fxFrame(grid,alt,draw,withImage=true){const [gh,gw]=grid,box=make('div','fx-frame');box.style.setProperty('--fx-ratio',`${REPORT.width}/${REPORT.height}`);
+ if(withImage){const im=image(REPORT.frame_file,alt);im.loading='eager';box.append(im);}else{box.style.aspectRatio=`${REPORT.width}/${REPORT.height}`;}
+ const svg=svgEl('svg',{viewBox:`0 0 ${gw} ${gh}`,preserveAspectRatio:'none'});if(withImage)svg.setAttribute('aria-hidden','true');else{svg.setAttribute('role','img');svg.setAttribute('aria-label',alt);}
+ draw(svg);box.append(svg);return box;}
+function fxStroke(svg,tag,attrs,colour,width,dash=''){svg.append(svgEl(tag,{...attrs,fill:'none',stroke:'#fff',...{'stroke-width':width+3,'vector-effect':'non-scaling-stroke','stroke-opacity':.9}}),
+ svgEl(tag,{...attrs,fill:'none',stroke:colour,'stroke-width':width,'stroke-dasharray':dash,'vector-effect':'non-scaling-stroke'}));}
+const fxBox=(svg,cell,width=3,dash='')=>fxStroke(svg,'rect',{x:cell[1],y:cell[0],width:1,height:1},'#16181d',width,dash);
+/* Cell colours: a linear ramp through `stops`. */
+function fxColour(stops,t){t=Math.min(1,Math.max(0,t))*(stops.length-1);const i=Math.min(stops.length-2,Math.floor(t)),f=t-i,h=(s,k)=>parseInt(s.slice(1+2*k,3+2*k),16);
+ return `rgb(${[0,1,2].map(k=>Math.round(h(stops[i],k)*(1-f)+h(stops[i+1],k)*f)).join(',')})`;}
+function fxCells(svg,values,low,high,stops,opacity){values.forEach((row,r)=>row.forEach((v,c)=>{if(v==null)return;svg.append(svgEl('rect',{x:c,y:r,width:1.01,height:1.01,fill:fxColour(stops,high>low?(v-low)/(high-low):0),'fill-opacity':opacity}));}));}
+/* A patch with its surroundings (3 x 3 cells), the patch itself boxed. */
+function fxTile(src,node,alt,arrow){if(!src){const t=make('div','fx-tile'),im=image(node.crop_file,alt);t.style.aspectRatio='1';im.style.cssText='width:100%;height:100%;object-fit:cover';t.append(im);if(arrow)t.append(arrow);return t;}
+ const span=n=>Math.min(3,n),sw=span(node.grid_w),sh=span(node.grid_h),c0=Math.min(Math.max(0,node.col-1),node.grid_w-sw),r0=Math.min(Math.max(0,node.row-1),node.grid_h-sh);
+ const t=make('div','fx-tile');t.style.aspectRatio=`${REPORT.width*sw/node.grid_w}/${REPORT.height*sh/node.grid_h}`;const im=image(src,alt);
+ im.style.cssText=`width:${100*node.grid_w/sw}%;height:${100*node.grid_h/sh}%;left:${-100*c0/sw}%;top:${-100*r0/sh}%`;
+ const b=make('i');b.style.cssText=`left:${100*(node.col-c0)/sw}%;top:${100*(node.row-r0)/sh}%;width:${100/sw}%;height:${100/sh}%`;t.append(im,b);if(arrow)t.append(arrow);return t;}
+/* Mean camera-relative motion of a patch, drawn over it (same data as the temporal evidence cards). */
+function fxArrow(flow){const s=flow?.per_gap?.[String(gap??flow.default_gap)]??flow?.per_gap?.[String(flow?.default_gap)];if(!s||s.status==='invalid')return null;
+ const svg=svgEl('svg',{viewBox:'0 0 100 100',role:'img','aria-label':`Motion: ${s.label||s.status}`});svg.classList.add('fx-arrow');
+ const add=d=>{for(const [c,w] of [['#fff',13],['#c8620a',7]])svg.append(svgEl('path',{d,fill:'none',stroke:c,'stroke-width':w,'stroke-linecap':'round','stroke-linejoin':'round',transform:s.status==='moving'?`rotate(${s.angle*180/Math.PI} 50 50)`:''}));};
+ if(s.status==='moving')add('M22 50H76M60 35L76 50L60 65');else if(s.status==='mixed')add('M30 40H70M59 30L70 40L59 50M70 66H30M41 56L30 66L41 76');
+ else svg.append(svgEl('circle',{cx:50,cy:50,r:9,fill:'#c8620a',stroke:'#fff','stroke-width':4}));return svg;}
+/* First, middle and last frame of one matched patch's clip. */
+function fxClip(match){const c=match.clip,out=[];if(!c||!c.file||!(c.frames>1))return [fxTile(match.frame_file,match,'Example patch',fxArrow(match.flow))];
+ const picks=[...new Set([0,Math.round((c.frames-1)/2),c.frames-1])];
+ picks.forEach((f,k)=>{const t=make('div','fx-tile fx-clip');t.style.aspectRatio=`${c.frame_w}/${c.frame_h}`;t.style.backgroundImage=clipSafe(c.file);t.style.backgroundSize=`${100*c.frames}% 100%`;t.style.backgroundPosition=`${100*f/(c.frames-1)}% 0`;
+  t.setAttribute('role','img');t.setAttribute('aria-label',`Example clip, frame ${f+1} of ${c.frames}`);if(k===picks.length-1){const a=fxArrow(match.flow);if(a)t.append(a);}out.push(t);});return out;}
+function fxLike(words){const e=make('div','fx-like',words),s=svgEl('svg',{width:38,height:12,viewBox:'0 0 38 12','aria-hidden':'true'});s.append(svgEl('path',{d:'M2 6h31M27 1l7 5-7 5',fill:'none',stroke:'currentColor','stroke-width':2}));e.append(s);return e;}
+function fxBar(percent,label){const b=make('div','fx-bar'),t=make('div'),f=make('span');f.style.width=`${percent}%`;t.append(f);b.append(t,make('b','',`${percent}%`));b.setAttribute('role','img');b.setAttribute('aria-label',`${label}: ${percent}% of this patch's score`);return b;}
+function fxCard(entry,ex,t){const card=make('section','fx-card');card.style.setProperty('--src',`var(--fx-${t.source})`);card.style.setProperty('--shade',fxShade(t));
+ const head=make('div','fx-card-head'),h=make('h3','',t.name);if(t.code)h.title=`Concept ${t.code}`;head.append(h,make('small','',FX_KIND[t.source]));card.append(head);
+ const row=make('div','fx-row');let more=null;
+ if(t.source==='visual'){const tab=t.card==null?null:(entry.visual_tabs||[])[t.card],examples=(t.examples||[0,1,2]).map(i=>tab?.matches?.[i]).filter(Boolean);
+  row.append(fxTile(REPORT.frame_file,entry.anchor,'This patch'));
+  if(examples.length){row.append(fxLike('looks like'));examples.forEach((m,i)=>row.append(fxTile(m.frame_file,m,`Example ${i+1}, video ${m.video}`)));more=()=>{selectVisualTab(t.card);document.querySelector('.visual-evidence').scrollIntoView({behavior:'smooth',block:'start'});};}
+  else row.append(make('p','fx-muted','No similar patches from other videos were found for this pattern.'));}
+ else if(t.source==='temporal'){const tm=entry.temporal,mine=tm.available?tm.anchor.flow:null,match=t.card==null||!tm.available?null:tm.matches[0];
+  row.append(fxTile(REPORT.frame_file,entry.anchor,'This patch',fxArrow(mine)));
+  if(match){row.append(fxLike('moves like'),...fxClip(match));more=()=>document.querySelector('.temporal-evidence').scrollIntoView({behavior:'smooth',block:'start'});}
+  else row.append(make('p','fx-muted','No example clips were retrieved for this motion pattern.'));}
+ else{row.className='fx-prior';if(t.map){const all=t.map.flat().filter(v=>v!=null),lo=Math.min(...all),hi=Math.max(...all);row.append(fxFrame(ex.grid,'Places the model favours in every video; this patch is boxed',svg=>{fxCells(svg,t.map,lo,hi,['#eef5ee','#a9cfab','#2f7d3b'],1);fxBox(svg,ex.cell,2);},false));}
+  row.append(make('p','','Darker areas are places the model favours in every video.'));}
+ card.append(row,fxBar(t.percent,t.name));if(more){const b=make('button','fx-link','See more examples');b.type='button';b.onclick=more;card.append(b);}return card;}
+/* Lines from each outline to its card, redrawn whenever the layout changes. */
+function fxConnect(main,frame,cards,terms,grid){const svg=svgEl('svg',{'aria-hidden':'true'});svg.classList.add('fx-links');main.append(svg);
+ const draw=()=>{const m=main.getBoundingClientRect();if(!m.width)return;const f=frame.getBoundingClientRect();svg.replaceChildren();
+  terms.forEach((t,i)=>{const c=cards[i].getBoundingClientRect(),x0=f.left-m.left+f.width*t.link[0]/grid[1],y0=f.top-m.top+f.height*t.link[1]/grid[0],x1=c.left-m.left,y1=c.top-m.top+c.height/2,xe=f.right-m.left,ye=Math.min(Math.max(y1,f.top-m.top+14),f.bottom-m.top-14),k=(xe-x0)*.5,g=(x1-xe)*.5,d=`M${x0} ${y0}C${x0+k} ${y0} ${xe-k} ${ye} ${xe} ${ye}C${xe+g} ${ye} ${x1-g} ${y1} ${x1} ${y1}`; // leave through the frame's side, clear of the key
+   
+   svg.append(svgEl('path',{d,fill:'none',stroke:'#fff','stroke-width':6}),svgEl('path',{d,fill:'none',stroke:fxShade(t),'stroke-width':2.5}),svgEl('circle',{cx:x0,cy:y0,r:5,fill:fxShade(t),stroke:'#fff','stroke-width':2}));});};
+ return draw;}
+function renderFigure(entry,ex){const fig=ex.figure,wrap=make('div','fx'),H=fig.headline;
+ const h=make('p','fx-headline');const name=make('span','',H.name);name.style.color=`var(--fx-${H.source})`;h.append(document.createTextNode(H.before),name,document.createTextNode(H.after));wrap.append(h);
+ if(fig.caution)wrap.append(make('p','fx-caution',fig.caution));
+ const main=make('div','fx-main'),left=make('div'),right=make('div','fx-cards');
+ const frame=fxFrame(ex.grid,`Frame with this patch boxed and outlines of: ${fig.terms.map(t=>t.name).join('; ')}`,svg=>{[...fig.terms].reverse().forEach(t=>{if(!t.outline)return;svg.append(svgEl('path',{d:t.outline,fill:fxShade(t),'fill-opacity':.1,'fill-rule':'evenodd'}));fxStroke(svg,'path',{d:t.outline},fxShade(t),3.5,FX_DASH[Math.min(t.shade||0,2)]);});fxBox(svg,ex.cell,3.5);});
+ const key=make('div','fx-key'),item=(el,text)=>{const s=make('span'),g=svgEl('svg',{width:26,height:18,viewBox:'0 0 26 18','aria-hidden':'true'});g.append(el);s.append(g,make('span','',text));key.append(s);};
+ item(svgEl('rect',{x:4,y:2,width:18,height:14,fill:'none',stroke:'#16181d','stroke-width':3}),'Patch being explained');
+ for(const t of fig.terms)if(!t.outline)item(svgEl('rect',{x:2,y:2,width:22,height:14,rx:2,fill:fxShade(t),'fill-opacity':.35}),t.source==='position'?'No preferred place in the frame':`No distinct area (similar across the frame): ${t.name}`);else item(svgEl('ellipse',{cx:13,cy:9,rx:11,ry:7,fill:'none',stroke:fxShade(t),'stroke-width':3,'stroke-dasharray':FX_DASH[Math.min(t.shade||0,2)]}),t.source==='position'?'Where the model tends to look in any video':`Where it appears: ${t.name}`);
+ left.append(frame,key,make('p','fx-muted',`Each bar shows how much of the patch's score comes from that concept. Together, the bars make up the whole score.`));
+ const cards=fig.terms.map(t=>fxCard(entry,ex,t));right.append(...cards);
+ const rest=make('div','fx-rest');rest.style.setProperty('--shade','#5d6470');rest.append(make('div','','Everything else'),fxBar(fig.rest.percent,'Everything else'));if(fig.rest.text)rest.append(make('p','fx-muted',fig.rest.text));right.append(rest);
+ main.append(left,right);wrap.drawLinks=fxConnect(main,frame,cards,fig.terms,ex.grid);wrap.append(main);
+ const lower=make('div','fx-lower'),a=make('section'),b=make('section'),F=fig.focus,C=fig.context,S=fig.similar;
+ a.append(make('h3','',`How much does the rest of the scene matter?`));
+ if(C.available){const pair=make('div','fx-pair');for(const [title,values,alt] of [['Ignoring the rest of the scene',C.alone,'without comparing it with the rest of the scene'],['Considering the rest of the scene',C.scene,'compared with the rest of the scene']]){const f=make('figure');f.append(make('figcaption','',title),fxFrame(ex.grid,`How much “${F.name}” stands out ${alt}`,svg=>{svg.append(svgEl('rect',{x:0,y:0,width:ex.grid[1],height:ex.grid[0],fill:'#fff','fill-opacity':.45}));fxCells(svg,values,0,C.max,['#f5f1fa','#c9b3e2','#8a5fc0','#4a2186'],.72);fxBox(svg,ex.cell,2.5);}));pair.append(f);}
+  pair.title=C.definition;const s=make('div','fx-scale fx-muted');s.append(make('span','','Stands out less'),make('i'),make('span','','Stands out more'));a.append(pair,s,make('p','',`Both maps show “${F.name}”. ${C.text}`));}
+ else a.append(make('p','fx-muted',`These maps can't be drawn for this patch: ${C.reason}.`));
+ b.append(make('h3','','A similar patch that ranks lower'));
+ if(S.available){const node={...entry.anchor,row:S.cell[0],col:S.cell[1],grid_h:ex.grid[0],grid_w:ex.grid[1]},mine={...node,row:ex.cell[0],col:ex.cell[1]},pair=make('div','fx-pair');b.style.setProperty('--src',`var(--fx-${F.source})`);
+  for(const [title,n] of [['This patch',mine],['Similar patch',node]]){const f=make('figure');f.append(make('figcaption','',title),fxTile(REPORT.frame_file,n,title));pair.append(f);}
+  const w=make('div','fx-where');w.append(fxFrame(ex.grid,'Where the two patches are: solid box, this patch; dashed box, the similar patch',svg=>{fxBox(svg,ex.cell,2);fxBox(svg,S.cell,2,'4 3');}),make('p','',S.text));b.append(pair,w);}
+ else b.append(make('p','fx-muted',S.reason.replace(/\.?$/,'.')));
+ lower.append(a,b);wrap.append(lower,make('p','fx-muted fx-note',fig.note));return wrap;}
 function renderExplanation(entry){
- // The eight explanation inputs as plain text (built in Python: explanation_facts), in the order they
- // will be given to the LLM. Only the visual and temporal prototypes used for matching are described.
- // Top: the flow-chart explanation (explanation_flow_chart.py). Below, collapsed: every input it was built from.
- const body=$('explain-body');body.replaceChildren();const ex=entry.explanation||{};
- if(ex.available){
-  const head=make('div','ex-head');head.append(make('span',`ex-verdict ex-${ex.verdict_kind}`,ex.verdict));if(ex.summary)head.append(make('p','ex-summary',ex.summary));body.append(head);
-  for(const sec of ex.sections||[]){const s=make('section',(sec.images||[]).length?'ex-section ex-wide':sec.key==='drivers'||sec.key==='peers'?'ex-section ex-wide ex-prose':'ex-section');s.append(make('h4','',sec.title));
-   for(const line of sec.lines)s.append(make('p','',line));
-   if(sec.comparison){s.classList.add('ex-wide');s.append(comparisonView(sec.comparison));}
-   else if((sec.images||[]).length){const row=make('div','ex-maps');for(const im of sec.images){if(!im.file)continue;const img=make('img');img.src=im.file;img.alt=im.alt;img.loading='lazy';row.append(img);}s.append(row);}
-   body.append(s);}
-  if((ex.path||[]).length)body.append(make('p','ex-path',`Flow-chart path: ${ex.path.join(' → ')}`));
- }else body.append(make('div','placeholder',`Explanation unavailable (${ex.reason||'not generated'}).`));
- const facts=entry.explanation_facts||[];
- if(facts.length){const d=make('details','ex-inputs');d.append(make('summary','',`All explanation inputs (${facts.length} sections)`));
-  const grid=make('div','ex-inputs-grid');
-  for(const sec of facts){const s=make('section','ex-section');s.append(make('h4','',sec.title));for(const line of sec.lines)s.append(make('p','',line));grid.append(s);}
-  d.append(grid);body.append(d);}
+ const body=$('explain-body');body.replaceChildren();$('print-report').disabled=!entry.explanation?.available;if(linkObserver){linkObserver.disconnect();linkObserver=null;}const ex=entry.explanation||{};
+ if(!ex.available||ex.template!=='gate_scoring_sheet_v1'){renderNumbers(entry,body);return;}
+ const fig=ex.figure||{available:false,reason:'rebuild the report with --view-only'};
+ if(fig.available){const w=renderFigure(entry,ex);body.append(w);linkObserver=new ResizeObserver(w.drawLinks);linkObserver.observe(w.querySelector('.fx-main'));}else{const w=make('div','fx');w.append(make('p','placeholder',`Figure unavailable (${fig.reason}).`));body.append(w);}
+ const d=make('details','fx-details'),s=make('summary','','Show the numbers behind this figure');s.append(make('small','','gate equations, source table, concept scoring sheets and compared patches'));
+ const inner=make('div');renderNumbers(entry,inner);d.open=numbersOpen;d.ontoggle=()=>{numbersOpen=d.open;};d.append(s,inner);body.append(d);}
+/* ---------- level 2: how the gate is computed ---------- */
+/* Equations and symbols, typeset with LaTeX and stored as vector graphics: {key: [width pt, height pt, svg, alt text]}. */
+const GATE_MATH=__GATE_MATH__;
+function mathImg(key,scale=1.7,className='gx-m'){const [w,h,svg,alt]=GATE_MATH[key],im=make('img',className);im.src='data:image/svg+xml,'+encodeURIComponent(svg);im.alt=alt;im.style.width=`${(w*scale).toFixed(1)}px`;im.style.height=`${(h*scale).toFixed(1)}px`;if(className!=='gx-m')im.style.height='auto';return im;}
+/* Text with symbols: strings, nodes, and {m:key} for a typeset symbol. */
+function mixed(tag,className,...parts){const e=make(tag,className);for(const p of parts)e.append(p&&p.m?mathImg(p.m,p.s||1.4):p);return e;}
+const strong=t=>make('strong','',t);
+/* M_vis, w_tmp, ... in table text as real subscripts. */
+function subscripts(root){const walk=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),hits=[];while(walk.nextNode())if(/\b[Mw]_(vis|tmp|pos)\b/.test(walk.currentNode.data))hits.push(walk.currentNode);
+ for(const n of hits){const f=document.createDocumentFragment();n.data.split(/\b([Mw]_(?:vis|tmp|pos))\b/).forEach((p,i)=>{if(i%2){f.append(make('i','',p[0]),make('sub','',p.slice(2)));}else if(p)f.append(p);});n.replaceWith(f);}}
+// Names in the gate section: name = step 2 (maps), weight = step 3, term = step 4.
+const GX={visual:{c:'var(--v)',M:'Mv',w:'wv',name:'Visual Concept Derived Saliency',weight:'Visual Concept contribution',term:'Visual Concept'},temporal:{c:'var(--t)',M:'Mt',w:'wt',name:'Temporal Concept Derived Saliency',weight:'Temporal Concept contribution',term:'Temporal Concept'},position:{c:'var(--p)',M:'Mp',w:'wp',name:'Position Derived Saliency',weight:'Position contribution',term:'Position'}};
+const GX_RAMP={visual:['#eef4fb','#1f5fa8'],temporal:['#fdf2e8','#b85a08'],position:['#eef5ee','#2f7d3b']};
+function renderGate(ex){const box=make('section','gx'),f=(v,d=2)=>v==null||!Number.isFinite(Number(v))?'—':Number(v).toFixed(d),rows=ex.sources.rows.filter(r=>GX[r.source]),tint=(e,s)=>{e.style.setProperty('--c',GX[s].c);return e;};
+ box.append(make('h3','',`How the ${SL} gate is computed`),make('p','',"The gate says how much the model's concepts make this patch stand out from the rest of the frame."));
+ const card=(title,eq,...children)=>{const c=make('section','gx-card');c.append(make('h4','',title),...children);if(eq){const e=make('div','gx-eq');e.append(mathImg(eq,1.75,''));c.append(e);}return c;};
+ const steps=make('div','gx-steps');
+ // 1. score
+ const ing=(m,...t)=>{const d=make('div','gx-ing'),a=svgEl('svg',{width:15,height:17,viewBox:'0 0 16 18','aria-hidden':'true'});a.append(svgEl('path',{d:'M8 16V3M2.5 8.5L8 3l5.500 5.500',fill:'none',stroke:'#1b1e24','stroke-width':2.2}));d.append(mixed('span','',{m,s:1.8}),mixed('span','',...t),a);return d;};
+ steps.append(card('1. Score each concept','eq1',mixed('p','','How strongly does a concept call for attention at this patch? Three things raise its score ',{m:'z'},':'),
+  ing('u','It stands out ',strong('on its own')),ing('c','It stands out ',strong('in this scene')),ing('a','The patch ',strong('matches it'),' closely'),
+  mixed('p','gx-mut',{m:'i'},' is a patch and ',{m:'j'},' is a concept. ',{m:'lam'},' and ',{m:'tau'},' are the same for every patch.')));
+ // 2. share out over the frame
+ const maps=make('div','gx-maps'),list=make('div');
+ for(const r of rows){const d=tint(make('div','gx-map'),r.source),grid=(REPORT.priority_maps||{})[r.source],l=make('div');
+  if(grid){const all=grid.flat().filter(v=>v!=null),lo=Math.min(...all),hi=Math.max(...all);d.append(fxFrame(ex.grid,`${GX[r.source].name} over the frame, this patch boxed`,svg=>{fxCells(svg,grid.map(row=>row.map(v=>v==null?null:Math.pow(hi>lo?(v-lo)/(hi-lo):0,.75))),0,1,GX_RAMP[r.source],1);fxBox(svg,ex.cell,2);},false));}
+  l.append(make('b','',GX[r.source].name),mathImg(GX[r.source].M,1.6));d.append(l);list.append(d);}
+ const soft=make('div','gx-soft'),z=[3,2,1.5],ez=z.map(Math.exp),share=ez.map(v=>v/ez.reduce((a,b)=>a+b));soft.title='Illustration: three example scores and their softmax';soft.setAttribute('role','img');soft.setAttribute('aria-label','Illustration: scores of patches A, B and C before softmax and their shares after softmax. A takes most of the total.');
+ for(const [t,v] of [['Before softmax',z],['After softmax',share]]){const d=make('div'),b=make('div','gx-bars'),n=make('div','gx-abc');v.forEach((x,i)=>{const e=make('i');e.style.height=`${32*x/v[0]}px`;b.append(e);n.append(make('span','','ABC'[i]));});d.append(make('b','',t),b,n);soft.append(d);}
+ maps.append(list,soft);
+ steps.append(card('2. Compare across the frame','eq2',mixed('p','','Each source shares out a fixed total over all patches. ',strong('If one patch gains, the others lose.')),maps,
+  mixed('p','gx-mut','The equation gives the first two maps (',make('em','','s'),' is vis or tmp). ',{m:'Mp'},' is a learned map, the same for every video.')));
+ // 3. weights
+ const wbar=make('div','gx-wbar'),wl=[];for(const r of rows){const s=tint(make('span','',(r.w||0)>.1?f(r.w):''),r.source);s.style.width=`${100*(r.w||0)}%`;wbar.append(s);const d=tint(make('div','gx-w'),r.source);d.append(make('i'),mixed('span','',{m:GX[r.source].w,s:1.6}),make('span','',GX[r.source].weight),make('b','',f(r.w)));wl.push(d);}
+ steps.append(card('3. Decide what to rely on','eq3',mixed('p','',"A small network reads this patch's concepts and decides ",strong('how much each source counts here'),'.'),wbar,...wl,
+  mixed('p','gx-mut','The three weights always add up to 1. ',{m:'ri'}," stands for the patch's concepts and how well they match.")));
+ // 4. multiply and add, with this patch's own values
+ const sum=make('div','gx-sum'),four=make('section','gx-card'),head=make('div','gx-head'),terms=make('div','gx-terms'),gate=Number(ex.sources.gate)||0;
+ head.append(make('h4','','4. Multiply and add up'),mathImg('eq4',1.75,''));
+ rows.forEach((r,i)=>{if(i)terms.append(make('i','','+'));const t=tint(make('div','gx-term'),r.source),p=make('div','gx-prod'),val=(v,m)=>{const s=make('span','',f(v)),k=make('small');k.append(mathImg(m,1.35));s.append(k);return s;};p.append(val(r.w,GX[r.source].w),make('span','','×'),val(r.M,GX[r.source].M),make('span','','='),make('strong','',f(r.wM)));t.append(make('b','',GX[r.source].term),p);terms.append(t);});
+ const total=make('div','gx-total');total.append(make('b','',`${SLC} gate`),make('strong','',f(gate)),make('span','','times the average patch'));terms.append(make('i','','='),total);
+ const top=Math.max(1.3,gate*1.1),pos=v=>100*v/top,tight=Math.abs(gate-1)/top<.26,axis=make('div',`gx-axis${tight?' is-tight':''}`),bar=make('div','gx-gbar');bar.style.width=`${pos(gate)}%`;
+ for(const r of rows){const s=tint(make('span','',(r.wM||0)/top>.06?f(r.wM):''),r.source);s.style.width=`${gate>0?100*(r.wM||0)/gate:0}%`;bar.append(s);}
+ const tick=make('i'),avg=make('span','','1.0 = average'),mine=make('span','gx-this',`${f(gate)} = this patch`);tick.style.left=`${pos(1)}%`;
+ const place=(e,p)=>{if(p<12)e.style.left='0';else if(p>88)e.style.right='0';else{e.style.left=`${p}%`;e.style.transform='translateX(-50%)';}};place(avg,pos(1));place(mine,pos(gate));axis.append(bar,tick,avg,mine);
+ four.append(head,terms,axis,mixed('p','gx-mut',make('em','','HW'),' is the number of patches in the frame. The saliency values shown here already include it, so 1.0 is always the average patch. Values are rounded.'));
+ const eg=make('div','gx-ex'),dots=(n,s)=>{const d=tint(make('div','gx-dots'),s);for(let i=0;i<5;i++)d.append(make('i',i<n?'on':''));d.setAttribute('role','img');d.setAttribute('aria-label',`${n} of 5`);return d;};
+ eg.append(make('span'),make('span','gx-mut','Saliency'),make('span'),make('span','gx-mut','Weight'),make('span'),make('span','gx-mut','Result'));
+ for(const [s,n,a,b] of [['visual','Visual',5,1],['temporal','Temporal',1,4]]){const low=make('strong','','Low');eg.append(tint(make('b','',n),s),dots(a,s),make('span','','×'),dots(b,s),make('span','','='),low);}
+ sum.append(four,card('A strong pattern can still count for little',null,eg,mixed('p','',"Example: the visual pattern is strong, but the model doesn't rely on it. It relies on temporal change, but there is little temporal change. ",strong('The gate stays low.'))));
+ box.append(steps,sum);return box;}
+/* ---------- print: the figure on page 1, then how the gate is computed and the tables ---------- */
+function printPage(title){const page=make('section','pp'),head=make('div','pp-head');
+ head.append(make('b','',title),make('span','',`Video ${REPORT.video}, frame ${REPORT.frame_number}, patch ${selected+1} of ${anchors.length}`));page.append(head);return page;}
+function printBlock(page,...children){const inner=make('div','pp-inner');inner.append(...children);page.append(inner);return inner;}
+/* Try several layout widths and keep the one that prints largest in W x H; layouts whose tables spill over are skipped. */
+function fitBlock(inner,widths,top,H){const W=inner.parentNode.clientWidth;let best=null;inner.style.transform='';
+ for(const width of widths){const o={width};inner.style.width=`${width}px`;o.scale=Math.min(W/Math.max(width,inner.scrollWidth),H/inner.scrollHeight);
+  o.spills=[...inner.querySelectorAll('.xp-scroll,.xp-left,.gx-card,.gx-term,.gx-prod,.gx-map')].some(e=>e.scrollWidth>e.clientWidth+1);
+  if(!best||(best.spills&&!o.spills)||(best.spills===o.spills&&o.scale>best.scale))best=o;}
+ inner.style.width=`${best.width}px`;inner.querySelector('.fx')?.drawLinks?.();best.height=inner.scrollHeight*best.scale;inner.style.top=`${top}px`;inner.style.transform=`scale(${best.scale})`;return best;}
+/* The tables: compared patches listed per source are cut (and counted) if the text would otherwise print too small to read. */
+const PRINT_ROWS=[8,6,5,4,3],PRINT_MIN_SCALE=.72,TABLE_WIDTHS=[720,780,840,920,1000,1100,1200];
+function printRows(inner){const blocks=[...inner.querySelectorAll('.xp-others')].map(box=>{const more=box.querySelector('.xp-more'),rows=[...box.querySelectorAll('.xp-otable tbody tr:not(.is-this)')].filter(r=>!more?.contains(r)),extra=more?more.querySelectorAll('tbody tr').length:0,note=make('p','xp-small');more?.remove();box.append(note);return {rows,extra,note};});
+ return shown=>{for(const b of blocks){b.rows.forEach((r,i)=>{r.hidden=i>=shown;});const left=b.extra+Math.max(0,b.rows.length-shown);b.note.hidden=!left;b.note.textContent=`${left} more ${left===1?'patch is':'patches are'} listed in the on-screen report; all are marked on the grid.`;}
+  return blocks.some(b=>b.rows.length>PRINT_ROWS.at(-1));};}
+async function printReport(){const entry=anchors[selected],ex=entry?.explanation;if(!ex?.available)return;
+ const button=$('print-report'),title=document.title;button.disabled=true;document.querySelector('.print-root')?.remove();
+ const root=make('div','print-root'),one=printPage('What makes this patch stand out'),two=printPage('The numbers behind the figure');
+ const figure=printBlock(one,ex.figure?.available?renderFigure(entry,ex):make('p','placeholder',`Figure unavailable (${ex.figure?.reason||'rebuild the report with --view-only'}).`));
+ const gate=printBlock(two,renderGate(ex)),tables=printBlock(two);renderTables(entry,tables);const showRows=printRows(tables);
+ root.append(one,two);document.body.append(root);
+ let cleaned=false;const clean=()=>{if(cleaned)return;cleaned=true;root.remove();document.body.classList.remove('is-printing');document.title=title;button.disabled=false;};
+ try{
+  const clips=[...root.querySelectorAll('.fx-clip')].map(e=>{const im=new Image();im.src=e.style.backgroundImage.slice(5,-2);return im;});
+  root.querySelectorAll('img').forEach(im=>{im.loading='eager';});
+  await Promise.all([...root.querySelectorAll('img'),...clips].map(im=>im.decode().catch(()=>{})));
+  const start=one.querySelector('.pp-head').offsetHeight+12,room=one.clientHeight-start;
+  fitBlock(figure,[880,940,1000,1060,1120],start,room);
+  // Level 2 starts with the gate; the tables follow on the same page if they stay readable, otherwise on the next one.
+  const g=fitBlock(gate,[1000,1040,1080,1120,1160],start,room),next=start+g.height+16;
+  showRows(PRINT_ROWS[0]);
+  if(fitBlock(tables,TABLE_WIDTHS,next,two.clientHeight-next).scale<PRINT_MIN_SCALE){
+   const three=printPage('The numbers behind the figure, continued');three.append(tables);root.append(three);
+   for(const n of PRINT_ROWS){const more=showRows(n);if(fitBlock(tables,TABLE_WIDTHS,start,room).scale>=PRINT_MIN_SCALE||!more)break;}}
+  document.body.classList.add('is-printing');document.title=`explanation_video${REPORT.video}_frame${REPORT.frame_number}_patch${selected+1}`.replace(/[^\w.-]+/g,'_');
+  window.addEventListener('afterprint',clean,{once:true});window.print();
+ }catch(error){clean();throw error;}}
+/* ---------- the numbers: fixed template ---------- */
+function renderNumbers(entry,body){const ex=entry.explanation||{};if(ex.available&&ex.template==='gate_scoring_sheet_v1')body.append(renderGate(ex),make('h3','gx-next','This patch in detail'));renderTables(entry,body);}
+function renderTables(entry,body){
+ // Fixed template (explanation_flow_chart.explain_patch): breadcrumb, coverage, the source table, and per
+ // significant source its scoring sheet and the patches it outranks despite a higher source-derived saliency.
+ // renderGate, above the tables, shows how the gate is computed.
+ const ex=entry.explanation||{};
+ if(!ex.available){body.append(make('div','placeholder',`Explanation unavailable (${ex.reason||'not generated'}).`));return;}
+ if(ex.template!=='gate_scoring_sheet_v1'){body.append(make('div','placeholder','This report was built with an older explanation; rebuild it with --view-only to show the scoring sheet.'));return;}
+ const f=(v,d=2)=>v==null||!Number.isFinite(Number(v))?'—':Number(v).toFixed(d);
+ const sh=v=>v==null?'—':`${(100*v).toFixed(0)}%`;
+ const pc=v=>v==null?'—':`${Math.round(v)}th pct`;
+ const wrap=make('div','xp'),left=make('div','xp-left');
+ // breadcrumb through the computation
+ const path=make('div','xp-path');ex.path.forEach((s,i)=>{if(i)path.append(make('span','xp-arrow','→'));const b=make('span','xp-step');b.append(make('small','',s.label),make('b','',s.value));path.append(b);});left.append(path);
+ // coverage: stage-4 gate rank next to the final saliency rank
+ const c=ex.coverage||{};left.append(make('p',`xp-cov${c.in_gate_top?'':' is-flag'}`,
+  `${SLC} gate rank ${c.gate_rank} of ${c.out_of} · final saliency rank ${c.saliency_rank} of ${c.out_of}`+
+  (c.in_gate_top?'':` · Stage ${SN} does not rank this patch among its top ${c.salient_count} (the number of salient patches); its final rank is set after stage ${SN}${SN==='4'&&c.stage3_rank?` (stage-3 gate rank ${c.stage3_rank})`:''}.`)));
+ // source table
+ const st=ex.sources,rows=st.rows,t=make('table','xp-t xp-sources'),thead=make('thead'),hr=make('tr');hr.append(make('th',''));
+ for(const r of rows){const th=make('th','',r.label);th.style.color=SOURCE_COLORS[r.source];hr.append(th);}thead.append(hr);const tb=make('tbody');
+ const line=(label,title,cell)=>{const tr=make('tr'),th=make('th','',label);th.title=title||'';tr.append(th);for(const r of rows){const td=make('td');const v=cell(r);if(v instanceof Node)td.append(v);else td.textContent=v;tr.append(td);}tb.append(tr);};
+ line('Source-derived saliency M','Visual / temporal concept priority, position prior; gate units (1.0 = frame average) and percentile within this frame',r=>`${f(r.M)} · ${pc(r.M_pct)}`);
+ line('Contribution weight w','Visual / temporal concept contribution, position contribution (the three add up to 1)',r=>f(r.w));
+ line('Significant (w > 1/3)',st.threshold_note,r=>{const b=make('input');b.type='checkbox';b.checked=!!r.significant;b.disabled=true;b.setAttribute('aria-label',`${r.label} significant`);return b;});
+ line('w·M','Activated visual / temporal concept saliency, position-derived saliency (gate units)',r=>f(r.wM));
+ line('Share of the gate','',r=>sh(r.share));
+ const tot=make('tr','is-total');tot.append(make('th','',`${SLC} gate = Σ w·M`));const gtd=make('td','',`${f(st.gate)}× frame average (rank ${st.gate_rank} of ${st.out_of})`);gtd.colSpan=rows.length;tot.append(gtd);tb.append(tot);
+ t.append(thead,tb);const ts=make('section','xp-sec');ts.append(make('h4','','Sources at this patch'),t,make('p','xp-small',st.threshold_note));left.append(ts);
+ // per significant source
+ for(const sec of ex.sections||[]){const s=make('section','xp-sec');s.style.setProperty('--src',SOURCE_COLORS[sec.source]);const sheet=sec.sheet||{};
+  s.append(make('h4','xp-src',sheet.title||sec.source));
+  if(sec.source==='position'){const kv=make('div','kv');const add=(k,v)=>kv.append(make('span','',k),make('b','',v));
+   add('Position prior M_pos',`${f(sheet.M)} · ${pc(sheet.M_pct)} · rank ${sheet.M_rank??'—'}`);add('Position contribution w_pos',f(sheet.w));add('Position-derived saliency w·M',f(sheet.wM));
+   add(`Dataset saliency in this block${sheet.block?` (${sheet.block})`:''}`,sheet.dataset_saliency?`${pc(sheet.dataset_saliency.mean)} ± ${f(sheet.dataset_saliency.std,0)}`:'—');s.append(kv);}
+  else if(!sheet.available)s.append(make('p','xp-small',sheet.reason||'Unavailable'));
+  else{const cols=sheet.columns,table=make('table','xp-t xp-sheet'),h=make('tr');
+   for(const [k,label] of [['concept','Concept'],['map','Where it fires'],['activation',cols.activation],['unary_pct',cols.unary_pct],['unary_dataset',cols.unary_dataset],['context_pct',cols.context_pct],['share_of_M',cols.share_of_M],['gate_part',cols.gate_part]])h.append(make('th','',label));
+   const th=make('thead');th.append(h);const body2=make('tbody');
+   for(const r of sheet.rows){const tr=make('tr');const td0=make('td','xp-concept');td0.append(conceptChip(entry,sec.source,r));tr.append(td0);
+    const tdm=make('td');if(r.activation_map){const im=image(r.activation_map,`Activation of ${r.name} over the frame`,'xp-thumb');tdm.append(im);}else tdm.append(na('—'));tr.append(tdm);
+    for(const v of [f(r.activation),pc(r.unary_pct),r.unary_dataset?`${pc(r.unary_dataset.mean)} ± ${f(r.unary_dataset.std,0)}`:'—',pc(r.context_pct),sh(r.share_of_M),f(r.gate_part,3)])tr.append(make('td','num',v));body2.append(tr);}
+   if(sheet.other){const tr=make('tr','xp-other');const td=make('td','',`${sheet.other.count} other slot${sheet.other.count>1?'s':''}`);td.colSpan=6;tr.append(td,make('td','num',sh(sheet.other.share_of_M)),make('td','num',f(sheet.other.gate_part,3)));body2.append(tr);}
+   const T=sheet.total,tt=make('tr','is-total'),td=make('td','',`Total: M ${f(T.M)} (${pc(T.M_pct)}) × w ${f(T.w)} = w·M`);td.colSpan=7;tt.append(td,make('td','num',f(T.wM,3)));body2.append(tt);
+   table.append(th,body2);const scroll=make('div','xp-scroll');scroll.append(table);s.append(scroll);
+   if(sheet.lift){const L=sheet.lift.all,words={unary:'unary',contextual:'contextual',match:'activation',weight:'weight'};
+    s.append(make('p','xp-small',`Above the frame average mostly through its ${sheet.lift.words} (+${f(sheet.lift.bits,2)} bits). All factors, bits above the frame average: `+Object.entries(L).map(([k,v])=>`${words[k]} ${v>=0?'+':''}${f(v,2)}`).join(' · ')+'.'));}}
+  s.append(othersBlock(ex,sec));left.append(s);}
+ if(ex.size)left.append(make('p','xp-small',`Explanation size: ${ex.size.terms} of ${ex.size.of} gate terms (concept slots and position) cover ${Math.round(100*ex.size.coverage)}% of this patch's gate.`));
+ subscripts(left);wrap.append(left);body.append(wrap);
 }
+/* A concept row's link to its evidence card (thumbnail = its first match). */
+function conceptChip(entry,source,r){const b=make('button','xp-chip');b.type='button';b.style.setProperty('--src',SOURCE_COLORS[source]);
+ let thumb=null;
+ if(source==='visual'&&r.card!=null){thumb=(entry.visual_tabs||[])[r.card]?.matches?.[0]?.crop_file;b.onclick=()=>{selectVisualTab(r.card);document.querySelector('.visual-evidence').scrollIntoView({behavior:'smooth',block:'start'});};b.title='Show this concept\'s evidence cards';}
+ else if(source==='temporal'&&r.card!=null){thumb=entry.temporal?.matches?.[0]?.crop_file;b.onclick=()=>document.querySelector('.temporal-evidence').scrollIntoView({behavior:'smooth',block:'start'});b.title='Show this concept\'s evidence cards';}
+ else{b.disabled=true;b.title='No evidence cards for this concept in the report';}
+ if(thumb)b.append(image(thumb,`${r.name} example`,'xp-chip-img'));b.append(make('span','',r.name));return b;}
+/* Patches with a higher source-derived saliency that the model still ranks below this patch. */
+function othersBlock(ex,sec){const o=sec.others,box=make('div','xp-others');if(!o){box.append(make('p','xp-small','Not computable (final saliency map unavailable).'));return box;}
+ const sym={visual:'vis',temporal:'tmp',position:'pos'}[sec.source];box.append(make('h5','',o.title));
+ if(!o.rows.length){box.append(make('p','xp-small',`None: every patch with a higher M_${sym} is also ranked above this patch.`));return box;}
+ const f=(v,d=2)=>v==null?'—':Number(v).toFixed(d);
+ const fig=make('div','xp-ofig'),grid=make('div','cmp-img');const img=make('img');img.src=ex.frame;img.alt='Frame';grid.append(img);
+ const cells=make('div','cmp-fgrid');const [gh,gw]=ex.grid;cells.style.gridTemplateColumns=`repeat(${gw},1fr)`;cells.style.gridTemplateRows=`repeat(${gh},1fr)`;
+ const kind={},spans={};for(const r of o.rows)kind[r.cell.join(',')]=r.kind;
+ for(let rr=0;rr<gh;rr++)for(let cc=0;cc<gw;cc++){const k=`${rr},${cc}`,c=make('span','cmp-fcell'+(k===ex.cell.join(',')?' is-self':''));if(kind[k])c.style.background=kind[k]==='later'?'#6b8e23':'#e3a144';spans[k]=c;cells.append(c);}
+ const hover=(tr,k)=>{tr.addEventListener('mouseenter',()=>{const c=spans[k];if(!c)return;tr.classList.add('is-hot');c.classList.add('is-hot');cells.classList.add('is-hovering');});tr.addEventListener('mouseleave',()=>{tr.classList.remove('is-hot');const c=spans[k];if(c)c.classList.remove('is-hot');cells.classList.remove('is-hovering');});};
+ grid.append(cells);const leg=make('div','xp-oleg');for(const [k,colour] of [['gate','#e3a144'],['later','#6b8e23']]){const s=make('span');const i=make('i');i.style.background=colour;s.append(i,document.createTextNode(o.legend[k]));leg.append(s);}
+ fig.append(grid,leg);box.append(fig);
+ const keys=['w_vis','w_tmp','w_pos','M_vis','M_tmp','M_pos','gate'],t=make('table','xp-t xp-otable'),h=make('tr');
+ for(const l of ['Patch cell','Visual concept contribution','Temporal concept contribution','Position contribution','Visual concept priority','Temporal concept priority','Position prior',`${SLC} gate`,'Reason the model ranks it lower'])h.append(make('th','',l));
+ const th=make('thead');th.append(h);const tb=make('tbody');
+ const me=make('tr','is-this');me.append(make('td','','This patch'));for(const k of keys)me.append(make('td','num',f(o.this[k])));me.append(make('td',''));hover(me,ex.cell.join(','));tb.append(me);
+ const SHOWN=8,rowOf=r=>{const tr=make('tr');tr.append(make('td','',`(${r.cell[0]}, ${r.cell[1]})`));for(const k of keys)tr.append(make('td','num',f(r[k])));tr.append(make('td','xp-reason',r.reason));hover(tr,r.cell.join(','));return tr;};
+ for(const r of o.rows.slice(0,SHOWN))tb.append(rowOf(r));
+ t.append(th,tb);const sc=make('div','xp-scroll');sc.append(t);box.append(sc);
+ if(o.rows.length>SHOWN){const d=make('details','xp-more');d.append(make('summary','',`Show all ${o.rows.length} patches (${o.rows.length-SHOWN} more; all are marked on the grid)`));
+  const t2=make('table','xp-t xp-otable'),tb2=make('tbody');for(const r of o.rows.slice(SHOWN))tb2.append(rowOf(r));t2.append(tb2);const sc2=make('div','xp-scroll');sc2.append(t2);d.append(sc2);box.append(d);}
+ return box;}
 /* ---------- selection ---------- */
 function selectAnchor(index,scroll){
  if(index<0||index>=anchors.length)return;selected=index;const entry=anchors[index],a=entry.anchor;
@@ -3960,12 +4640,13 @@ function selectAnchor(index,scroll){
  $('detail-title').textContent=`Patch ${String(index+1).padStart(2,'0')}`;
  $('detail-meta').textContent=`${frameIdentity(a)} (${a.target_name}) · cell ${a.row}, ${a.col} · saliency percentile ${percent(a.percentile)} · LLM: ${(entry.visual_tabs||[]).map(t=>`P${t.prototype_id} ${statusName(t.query_status)}`).join(', ')||'—'}`;
  $('previous').disabled=index===0;$('next').disabled=index===anchors.length-1;
- vtab=0;fillGaps(entry);renderVisualTabs(entry);renderTopK(entry);renderVisual();renderTemporal();renderPatterns(entry);renderWeights(entry);renderExplanation(entry);
+ // Open the evidence tab of the figure's leading visual concept, so both show the same pattern first.
+ vtab=entry.explanation?.figure?.terms?.find(t=>t.source==='visual'&&t.card!=null)?.card??0;fillGaps(entry);renderVisualTabs(entry);renderTopK(entry);renderVisual();renderTemporal();renderPatterns(entry);renderWeights(entry);renderExplanation(entry);
  $('selection-announcement').textContent=`Patch ${index+1} selected.`;
  if(scroll){const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;$('detail-panel').scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});}
 }
 function closePanel(){selected=-1;$('detail-panel').hidden=true;$('selection-prompt').hidden=false;$('topk-body').replaceChildren(make('p','topk-note','Select a salient patch.'));document.querySelectorAll('[data-anchor-index]').forEach(e=>{e.classList.remove('is-active');e.setAttribute('aria-pressed','false');});if(returnFocus?.isConnected)returnFocus.focus({preventScroll:true});}
-$('previous').onclick=()=>selectAnchor(selected-1,false);$('next').onclick=()=>selectAnchor(selected+1,false);$('close-panel').onclick=closePanel;$('play-clips').onclick=playClips;
+$('previous').onclick=()=>selectAnchor(selected-1,false);$('next').onclick=()=>selectAnchor(selected+1,false);$('close-panel').onclick=closePanel;$('play-clips').onclick=playClips;$('print-report').onclick=printReport;
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('detail-panel').hidden){e.preventDefault();closePanel();}});
 if(anchors.length)selectAnchor(0,false);
 </script></body></html>
@@ -4028,7 +4709,7 @@ def prototype_overlap_data(anchor, matches):
         recurring = None if group is None else [{"id": p, "count": counts[p]} for p in group if counts[p] >= 2]
         per_match.append({"node_id": node["id"], "topk_ids": group,
                           "with_anchor": overlap, "across_matches": recurring})
-    return {"definition": "stage4 top-k prototype candidate IDs; not forward-valid participation",
+    return {"definition": f"{EXPLAIN_STAGE} top-k prototype candidate IDs; not forward-valid participation",
             "anchor_ids": anchor_ids, "match_count": len(matches), "matches_with_metadata": known,
             "common_to_all": common,
             "recurring": [{"id": p, "count": count} for p, count in sorted(counts.items()) if count >= 2],
@@ -4102,7 +4783,8 @@ def report_view_payload(report):
                                       or category_contributions(entry.get("signals")),
             "gate": (entry.get("explanation_inputs") or {}).get("gate")})
     temporal_protocol = report.get("temporal_protocol") or {}
-    return {"video": frame["video"], "frame_name": frame["target_name"], "frame_number": frame["target_index"]+1,
+    return {"stage": (report.get("protocol") or {}).get("stage") or "stage4",
+            "video": frame["video"], "frame_name": frame["target_name"], "frame_number": frame["target_index"]+1,
             "width": frame.get("input_w", 640), "height": frame.get("input_h", 360),
             "frame_file": "frame.png", "cutoff": cutoff, "top_k": meta["top_k"],
             "status": report["status"], "error": report.get("error"), "map": report["prediction_display"],
@@ -4115,7 +4797,92 @@ def report_view_payload(report):
                                 or [[stop, "#%02x%02x%02x" % color] for stop, color in FLOW_COLOR_STOPS],
             "clip_fps": (temporal_protocol.get("clips") or {}).get("fps", TEMPORAL_CLIP_FPS),
             "source_names": list((report.get("signal_settings") or {}).get("source_names") or SOURCE_NAMES),
+            # {"visual:7": "explanation/activation_visual_7.png", ...}: where each concept fires in this frame.
+            "activation_maps": {key: value["file"] for key, value in
+                                ((report.get("explanation_maps") or {}).get("activation_images") or {}).items()},
+            "priority_maps": priority_maps(report.get("explanation_maps")),   # M of each source over the frame
+            "activation_grid": (report.get("explanation_maps") or {}).get("grid"),
             "anchors": entries}
+
+
+def figure_markdown(fig):
+    """The level-1 figure's content as text (the pictures are only in report.html)."""
+    if not fig.get("available"):
+        return []
+    md = [f"**{fig['headline']['text']}**", ""] + ([fig["caution"], ""] if fig.get("caution") else [])
+    md += ["| What the concept gate responds to | Share of the patch's score |", "| --- | --- |"]
+    for term in fig["terms"]:
+        code = f" ({term['code']})" if term.get("code") and term["named"] else ""
+        md.append(f"| {term['name']}{code}".replace("\n", " ") + f" | {term['percent']}% |")
+    note = fig["rest"].get("text")
+    md += [f"| Everything else{f' ({note[0].lower() + note[1:]})' if note else ''} | {fig['rest']['percent']}% |", ""]
+    if fig["context"].get("available"):
+        md += [fig["context"]["text"], ""]
+    similar = fig["similar"]
+    if similar.get("available"):
+        md += [f"Similar patch that ranks lower, cell ({similar['cell'][0]}, {similar['cell'][1]}): {similar['text']}", ""]
+    return md + [fig["note"], ""]
+
+
+def explanation_markdown(ex):
+    """The fixed explanation template as Markdown (same content as the Explanation panel)."""
+    if not ex.get("available") or ex.get("template") != "gate_scoring_sheet_v1":
+        return ["### Explanation", "", f"Unavailable: {ex.get('reason') or 'rebuild the report'}", ""]
+    fmt = lambda v, d=2: "—" if v is None else f"{v:.{d}f}"
+    pct = lambda v: "—" if v is None else f"{round(v)}th pct"
+    md = ["### Explanation", "", *figure_markdown(ex.get("figure") or {}), "#### Numbers behind the figure", "",
+          f"**How the {stage_dash()} gate is computed**", "",
+          *(line for e in ex["equations"] for line in (f"{e['label']}: {e['text']}", "", f"$${e['tex']}$$", "")),
+          "**This patch in detail**", "",
+          " → ".join(f"{s['label']}: {s['value']}" for s in ex["path"]), ""]
+    c = ex["coverage"]
+    md += [f"{stage_dash().capitalize()} gate rank {c['gate_rank']} of {c['out_of']}; final saliency rank {c['saliency_rank']} of "
+           f"{c['out_of']}" + ("" if c["in_gate_top"] else f"; not among the {stage_dash()} top {c['salient_count']} "
+                               f"(final rank set after stage {stage_number()})") + ".", ""]
+    rows = ex["sources"]["rows"]
+    md += ["| | " + " | ".join(r["label"] for r in rows) + " |", "| --- |" + " --- |" * len(rows),
+           "| Source-derived saliency M | " + " | ".join(f"{fmt(r['M'])} ({pct(r['M_pct'])})" for r in rows) + " |",
+           "| Contribution weight w | " + " | ".join(fmt(r["w"]) for r in rows) + " |",
+           "| Significant (w > 1/3) | " + " | ".join("☑" if r["significant"] else "☐" for r in rows) + " |",
+           "| w·M | " + " | ".join(fmt(r["wM"]) for r in rows) + " |",
+           "| Share of the gate | " + " | ".join("—" if r["share"] is None else f"{100 * r['share']:.0f}%" for r in rows) + " |",
+           "", f"{stage_dash().capitalize()} gate = Σ w·M = {fmt(ex['sources']['gate'])}× frame average.", ""]
+    for sec in ex["sections"]:
+        sheet = sec["sheet"]
+        md += [f"#### {sheet.get('title', sec['source'])}", ""]
+        if sec["source"] == "position":
+            ds = sheet.get("dataset_saliency")
+            md += [f"- Position prior M_pos {fmt(sheet['M'])} ({pct(sheet['M_pct'])}, rank {sheet['M_rank']}); "
+                   f"w_pos {fmt(sheet['w'])}; w·M {fmt(sheet['wM'])}; dataset saliency in this block "
+                   + (f"{pct(ds['mean'])} ± {fmt(ds['std'], 0)}" if ds else "—") + ".", ""]
+        elif sheet.get("available"):
+            cols = sheet["columns"]
+            md += ["| Concept | " + " | ".join(cols[k] for k in ("activation", "unary_pct", "unary_dataset",
+                                                                  "context_pct", "share_of_M", "gate_part")) + " |",
+                   "| --- |" + " --- |" * 6]
+            for row in sheet["rows"]:
+                ud = row["unary_dataset"]
+                md.append(f"| {row['name']} | {fmt(row['activation'])} | {pct(row['unary_pct'])} | "
+                          + (f"{pct(ud['mean'])} ± {fmt(ud['std'], 0)}" if ud else "—")
+                          + f" | {pct(row['context_pct'])} | {100 * (row['share_of_M'] or 0):.0f}% | {fmt(row['gate_part'], 3)} |")
+            if sheet.get("other"):
+                md.append(f"| {sheet['other']['count']} other slots | | | | | "
+                          f"{100 * (sheet['other']['share_of_M'] or 0):.0f}% | {fmt(sheet['other']['gate_part'], 3)} |")
+            t = sheet["total"]
+            md += [f"| **Total w·M** | | | | | M {fmt(t['M'])} × w {fmt(t['w'])} | **{fmt(t['wM'], 3)}** |", ""]
+        others = sec.get("others")
+        if others and others["rows"]:
+            md += [f"*{others['title']}*", "", "| Cell | w_vis | w_tmp | w_pos | M_vis | M_tmp | M_pos | Gate | Reason |",
+                   "| --- |" + " --- |" * 8]
+            for row in others["rows"]:
+                md.append(f"| ({row['cell'][0]}, {row['cell'][1]}) | " + " | ".join(
+                    fmt(row.get(k)) for k in ("w_vis", "w_tmp", "w_pos", "M_vis", "M_tmp", "M_pos", "gate"))
+                    + f" | {row['reason']} |")
+            md.append("")
+    if ex.get("size"):
+        md += [f"Explanation size: {ex['size']['terms']} of {ex['size']['of']} gate terms cover "
+               f"{round(100 * ex['size']['coverage'])}% of this patch's gate.", ""]
+    return md
 
 
 def write_reports(report, outdir, heatmap_alpha=None):
@@ -4134,6 +4901,26 @@ def write_reports(report, outdir, heatmap_alpha=None):
             except (OSError, ValueError) as error:
                 maps["images"] = {}
                 print(f"Pipeline maps not rendered: {error}", flush=True)
+        # Where each concept fires in this frame (activation a_ij heatmaps): every decoder slot at
+        # each anchor, every described visual prototype and the matched temporal prototype.
+        wanted = set()
+        table = slot_table(maps)
+        for entry in report["anchors"]:
+            cell = anchor_grid_cell(entry, maps)
+            wanted |= {(s["source"], int(s["prototype_id"])) for s in table.get(cell) or [] if s.get("valid")}
+            wanted |= {("visual", int(g["prototype_id"])) for g in visual_groups_of(entry)
+                       if g.get("prototype_id") is not None}
+            selection = ((entry.get("temporal") or {}).get("selection") or {})
+            if selection.get("selected_prototype_id") is not None:
+                wanted.add(("temporal", int(selection["selected_prototype_id"])))
+        images = maps.get("activation_images") or {}
+        if any(f"{s}:{p}" not in images or not (outdir / images[f"{s}:{p}"]["file"]).is_file() for s, p in wanted):
+            try:
+                maps["activation_images"] = render_activation_maps(maps, outdir / "frame.png", outdir, wanted,
+                                                                   heatmap_alpha)
+            except (OSError, ValueError) as error:
+                maps["activation_images"] = {}
+                print(f"Concept activation maps not rendered: {error}", flush=True)
     for entry in report["anchors"]:
         for group in visual_groups_of(entry):
             group["prototype_overlap"] = prototype_overlap_data(entry["anchor"], group["matches"])
@@ -4147,7 +4934,8 @@ def write_reports(report, outdir, heatmap_alpha=None):
             entry["explanation"] = {"available": False, "reason": f"flow chart failed: {error}"}
     dump_json(outdir / "report.json", report)
     payload = json.dumps(report_view_payload(report), allow_nan=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-    (outdir / "report.html").write_text(REPORT_HTML.replace("__REPORT_DATA__", payload), encoding="utf-8")
+    stage = (report.get("protocol") or {}).get("stage") or "stage4"
+    (outdir / "report.html").write_text(REPORT_HTML.replace("__GATE_MATH__", gate_math_json(stage)).replace("__REPORT_DATA__", payload), encoding="utf-8")
     frame, meta = report["frame"], report["protocol"]
     md = ['# Visual pattern report', '',
           f"Video {frame['video']} · {frame['target_name']} · frame position {frame['target_index']+1} · {report['status']}", '',
@@ -4209,26 +4997,7 @@ def write_reports(report, outdir, heatmap_alpha=None):
                 md.append(f"| {number} | {node['id']} | {identity} | {node['motion_distance']:.4f} | "
                           f"{motion.get('speed', float('nan')):.3f} | {motion.get('direction') or motion.get('role', '')} |")
             md.append('')
-        explanation = entry.get("explanation") or {}
-        if explanation.get("available"):
-            md += ['### Explanation', '', f"**{explanation['verdict']}.** {explanation.get('summary') or ''}".rstrip(), '']
-            for section in explanation["sections"]:
-                md += [f"**{section['title']}**", ''] + [f"- {line}" for line in section["lines"]] + ['']
-                md += [f"![{image['alt']}]({image['file']})" for image in section.get("images") or []]
-                comparison = section.get("comparison") or {}
-                for table in comparison.get("tables") or []:
-                    md += [f"*{table['title']}*", "", "| | " + " | ".join(table["columns"]) + " |",
-                           "| --- |" + " --- |" * len(table["columns"])]
-                    md += [f"| {row['label']} | " + " | ".join("<br>".join(v) if isinstance(v, list) else str(v)
-                                                               for v in row["values"]) + " |" for row in table["rows"]]
-                    md += [""]
-                for card in (comparison.get("maps") or []) + ([comparison["combined"]] if comparison.get("combined") else []):
-                    value = f": this patch {card['value']}." if card.get("value") else ""
-                    md += [f"![{card['title']}]({card['image']}) {card['title']}{value} "
-                           f"{card.get('note') or ''} {' '.join(card.get('lines') or [])}".rstrip(), ""]
-        md += ['### Explanation inputs', '']
-        for section in entry.get("explanation_facts") or []:
-            md += [f"**{section['title']}**", ''] + [f"- {line}" for line in section["lines"]] + ['']
+        md += explanation_markdown(entry.get("explanation") or {})
     (outdir / "report.md").write_text('\n'.join(md), encoding="utf-8")
 
 
@@ -4342,15 +5111,33 @@ def temporal_evidence(anchor, frame, t, tgraph, motion, temporal_dir, outdir, qu
             "selection": trace, "matches": matches}
 
 
+def check_graph_stage(source_dir):
+    """Fail early, with the fix, when the prototype graph was built for another stage
+    (before the graph reader looks for this stage's activation cache)."""
+    path = Path(source_dir) / "manifest.json"
+    try:
+        graph_stage = json.loads(path.read_text()).get("graph_stage") or "stage4"
+    except (OSError, ValueError):
+        return   # the graph reader reports a missing or broken manifest itself
+    if graph_stage != EXPLAIN_STAGE:
+        hint = (f"Add --stage {graph_stage} to explain this graph, or pass a {EXPLAIN_STAGE} graph "
+                f"(generate_prot_graph.py --stage {EXPLAIN_STAGE}) with --prototype-graph-dir.")
+        raise ValueError(f"{source_dir} is a {graph_stage} prototype graph, but the report is explaining "
+                         f"{EXPLAIN_STAGE}{'' if EXPLAIN_STAGE != 'stage4' else ' (the default)'}. {hint}")
+
+
 def prepare(args):
     helper = load_module(args.prototype_script, "_pattern_prototype_graph")
+    set_explain_stage(args.stage or "stage4", helper)
     source_dir = Path(args.prototype_graph_dir or helper.OUTPUT_DIR).resolve()
     frame_label = args.frame_name or f"frame_{args.frame_no}"
+    stage_suffix = "" if EXPLAIN_STAGE == "stage4" else f"_{EXPLAIN_STAGE}"
     outdir = Path(args.output or SCRIPT_DIR / "pattern_report_outputs" /
-        (args.video_id + '_' + frame_label)).resolve()
+        (args.video_id + '_' + frame_label + stage_suffix)).resolve()
     if outdir.exists():
         raise FileExistsError(f"Output already exists: {outdir}. Use --describe-only to finish an existing report, or choose a new --output.")
-    with PrototypeGroupRetriever(helper, source_dir) as graph:
+    check_graph_stage(source_dir)
+    with PrototypeGroupRetriever(helper, source_dir, stage=EXPLAIN_STAGE) as graph:
         manifest = graph.manifest
         frame = select_frame(graph.con, args.video_id, args.dataset, args.frame_name, args.frame_no,
                              required=False) or {"query_mode": "on_demand"}
@@ -4388,8 +5175,8 @@ def prepare(args):
         except ImportError:
             pass
         report = {"schema_version": 2, "status": "prepared", "created_at": datetime.now(timezone.utc).isoformat(),
-            "frame": frame, "replay": replay, "protocol": {"stage": "stage4", "saliency_percentile": args.saliency_percentile,
-            "percentile_definition": "ascending midrank of mean raw predicted saliency_map per stage4 grid cell within its own frame; ties preserved",
+            "frame": frame, "replay": replay, "protocol": {"stage": EXPLAIN_STAGE, "saliency_percentile": args.saliency_percentile,
+            "percentile_definition": f"ascending midrank of mean raw predicted saliency_map per {EXPLAIN_STAGE} grid cell within its own frame; ties preserved",
             "retrieval_mode": PROTOTYPE_RETRIEVAL_MODE,
             "anchor_prototype_count": ANCHOR_PROTOTYPE_COUNT,
             "prototype_selection": f"highest mean anchor-to-member visual similarity among top-{ANCHOR_PROTOTYPE_COUNT} activated prototype groups",
@@ -4431,7 +5218,7 @@ def prepare(args):
             "enabled": lowlevel_state is not None, "reason": lowlevel_reason,
             "group": "anchor plus its visual matches (the images sent to the LLM)",
             "pool_size": len(lowlevel_state["pool"]) if lowlevel_state else None,
-            "pool_source": "random stage4 patches of the visual graph", "alpha": LOWLEVEL_ALPHA,
+            "pool_source": f"random {EXPLAIN_STAGE} patches of the visual graph", "alpha": LOWLEVEL_ALPHA,
             "null_groups": LOWLEVEL_NULL_GROUPS, "thresholds": lowlevel_state["thresholds"] if lowlevel_state else None,
             "prompt_version": PROMPT_VERSION}
         report["signal_settings"] = {"slot_outputs": {k: list(v) for k, v in CONCEPT_SLOT_OUTPUTS.items()},
@@ -4453,9 +5240,8 @@ def prepare(args):
         report["explanation_maps"] = frame_score_maps(anchor_table, frame_ctx.get("gates"), (grid_h, grid_w),
                                                      lam=PRIORITY_LAMBDA, tau=PRIORITY_TAU,
                                                      weights=weight_grids)
-        report["explanation_maps"]["top_prototypes"] = cell_top_prototypes(anchor_table)
-        report["explanation_maps"]["prototype_saliency"] = table_prototype_saliency(
-            report["explanation_maps"], anchors, graph, tgraph, (grid_h, grid_w))
+        if isinstance(report["explanation_maps"], dict):
+            report["explanation_maps"]["stage"] = EXPLAIN_STAGE
         speed_reference, speed_reason = None, None
         if tgraph is not None:
             try:
@@ -4752,6 +5538,10 @@ def arguments():
     parser.add_argument('--query-patch-count', type=int, default=QUERY_PATCH_COUNT,
                         help='Maximum most-similar matches from the winning prototype graph group, excluding anchor (default 8; 0 keeps all). Applied only to new retrieval runs; saved view/describe-only reports retain their matches.')
     parser.add_argument('--min-group-size', type=int, default=MIN_GROUP_SIZE, help=f'Minimum RETRIEVED matches per anchor (at least {MIN_GROUP_SIZE}); anchor not counted')
+    parser.add_argument('--stage', choices=EXPLAIN_STAGE_CHOICES, default=None,
+                        help='Decoder stage to explain: stage4 (default) or stage3. stage3 needs a stage-3 prototype graph '
+                             '(generate_prot_graph.py --stage stage3) passed with --prototype-graph-dir. '
+                             '--view-only/--describe-only reuse the stage recorded in report.json.')
     parser.add_argument('--stage4-cosine-relaxation', type=float, default=STAGE4_COSINE_RELAXATION,
                         help='Optional subtraction from SETTINGS MIN_STAGE4_COSINE; zero leaves that minimum unchanged. Overridden by --min-stage4-cosine.')
     parser.add_argument('--min-stage4-cosine', type=float,
@@ -4939,6 +5729,10 @@ def main():
     if args.describe_only or args.view_only:
         outdir = args.output.resolve()
         report = json.loads((outdir/'report.json').read_text())
+        recorded = (report.get('protocol') or {}).get('stage') or 'stage4'
+        if args.stage is not None and args.stage != recorded:
+            raise ValueError(f"This report explains {recorded}; --stage {args.stage} needs a new report.")
+        set_explain_stage(recorded)
     else:
         report, outdir = prepare(args)
     report.setdefault('protocol', {})['heatmap_alpha'] = float(args.heatmap_alpha)

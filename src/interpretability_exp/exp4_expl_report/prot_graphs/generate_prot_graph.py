@@ -6,6 +6,13 @@ The model is built through the current evaluation.py API using the checkpoint's
 model_config (including native top_k and temporal-infusion/decoder flags).
 CHECKPOINT_PATH=None follows evaluation.py. Legacy weights without model_config
 require matching train.py settings. Model configuration is recorded for replay.
+Optional argument: --stage {stage4,stage3} (default stage4) selects the visual
+prototype bank and patch grid the graph is built from (stage3 = 14x24 grid, its
+own prototypes, descriptor features from the reference backbone's stage3 output).
+The stage is recorded in the manifest as graph_stage; view/serve/export refuse a
+graph directory built for another stage, and extract refuses an existing one, so
+point OUTPUT_DIR at a separate directory for each stage. The temporal bank is
+shared and is only extracted with --stage stage4.
 Optional serve-only argument: --serve-patch-per-prot N (default SETTINGS N).
 For ACTION='serve', build the browser graph from only each prototype's first N
 positive-activation-ranked patches. Signatures/statistics use that same subset.
@@ -106,18 +113,20 @@ except ImportError:  # pragma: no cover - optional progress display
         return iterable
 
 # SETTINGS: edit here, then run the script.
-ACTION = "serve"  # extract | cache_similarity | view | serve | export_edges | temporal_graph | selftest
+ACTION = "extract"  # extract | cache_similarity | view | serve | export_edges | temporal_graph | selftest
 SCRIPT_DIR = Path(__file__).resolve().parent
 # prot_graphs/ -> exp4_expl_report/ -> interpretability_exp/ -> src/
 SRC_DIR = SCRIPT_DIR.parents[2]
 EVALUATION_FILE = SRC_DIR / "evaluation.py"
-CHECKPOINT_PATH = "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261129_154720/epoch_200.pth"  # None -> evaluation.py CHECKPOINT_PATH; or set a specific checkpoint.
+CHECKPOINT_PATH = "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261208_115849/epoch_020.pth"  # None -> evaluation.py CHECKPOINT_PATH; or set a specific checkpoint.
 DATASET_ROOTS = "/data/quantization/zaima/videosal_datasets/dhf1k/train"
-STAGES = ("stage4",)
+GRAPH_STAGE = "stage4"  # set by --stage; the visual bank/grid the graph uses
+STAGES = (GRAPH_STAGE,)
+GRAPH_STAGE_CHOICES = ("stage4", "stage3")
 WINDOW_STRIDE = 64
 BATCH_SIZE = 1
 NUM_WORKERS = None
-GPU_ID = 1
+GPU_ID = 0
 USE_EVAL_AMP = True
 TOP_K = 3  # original candidate memberships, retained for provenance only
 MAX_WINDOWS = None
@@ -402,7 +411,7 @@ def load_graph_model(ev, device, checkpoint_path, manifest=None):
                   "model_source_sha256": source_hash}
     print(
         f"Model config: {source}; temporal_concepts_on={temporal_on}; "
-        f"stage4={assignments.get('stage4')}",
+        f"{GRAPH_STAGE}={assignments.get(GRAPH_STAGE)}",
         flush=True,
     )
     return model, checkpoint, provenance, temporal_cache
@@ -582,7 +591,7 @@ def extract_temporal(temporal_out, batch_size):
 
 
 def activation_source(stage):
-    return "visual_activations" if stage == "stage4" else TEMPORAL_KEYS["activations"]
+    return TEMPORAL_KEYS["activations"] if stage == TEMPORAL_STAGE else "visual_activations"
 
 
 class GraphSink:
@@ -669,10 +678,16 @@ def extract_graph():
     from torch.utils.data import DataLoader, Subset
 
     kinds = tuple(dict.fromkeys(EXTRACT_GRAPHS))
+    if GRAPH_STAGE != "stage4" and "temporal" in kinds:
+        # The temporal bank is one shared bank on the stage4 grid; it does not
+        # change with --stage, so it is extracted only with the stage4 graph.
+        print(f"--stage {GRAPH_STAGE}: skipping the temporal graph (shared bank; "
+              "extract it with --stage stage4).", flush=True)
+        kinds = tuple(k for k in kinds if k != "temporal")
     if not kinds or any(k not in ("visual", "temporal") for k in kinds):
         raise ValueError("EXTRACT_GRAPHS must be a nonempty subset of ('visual', 'temporal').")
-    if "visual" in kinds and "stage4" not in STAGES:
-        raise ValueError("The prototype graph requires stage4 in STAGES.")
+    if "visual" in kinds and GRAPH_STAGE not in STAGES:
+        raise ValueError(f"The prototype graph requires {GRAPH_STAGE} in STAGES.")
     if WINDOW_STRIDE < 1 or BATCH_SIZE < 1 or TOP_K < 1 or not STAGES:
         raise ValueError("WINDOW_STRIDE, BATCH_SIZE, TOP_K and STAGES must be positive/nonempty.")
     dirs = {"visual": Path(OUTPUT_DIR).resolve(), "temporal": Path(TEMPORAL_OUTPUT_DIR).resolve()}
@@ -740,7 +755,8 @@ def extract_graph():
                 "batch_size": BATCH_SIZE, "top_k": TOP_K, "max_windows": MAX_WINDOWS,
                 "device": str(device), "seed": SEED, "coverage": [],
                 "amp_enabled": amp_enabled, "amp_dtype": str(amp_dtype) if amp_enabled else None,
-                "graph_representation": "prototype-patch top-N incidence plus complete stage4 prototype graph",
+                "graph_stage": GRAPH_STAGE,
+                "graph_representation": f"prototype-patch top-N incidence plus complete {GRAPH_STAGE} prototype graph",
                 "graph_version": GRAPH_VERSION, "similarity_settings": similarity_settings(),
                 "reference_feature_provenance": feature_provenance,
                 "edge_weight": "native prototype activation",
@@ -758,7 +774,7 @@ def extract_graph():
         sinks["visual"] = GraphSink("visual", dirs["visual"], dict(manifest, graph_kind="visual", coverage=[]))
     if "temporal" in kinds:
         sinks["temporal"] = GraphSink("temporal", dirs["temporal"], dict(
-            manifest, graph_kind="temporal", coverage=[], stages=[TEMPORAL_STAGE],
+            manifest, graph_kind="temporal", coverage=[], stages=[TEMPORAL_STAGE], graph_stage=TEMPORAL_STAGE,
             graph_representation="temporal prototype-patch top-N incidence plus complete temporal prototype graph",
             edge_weight=f"native temporal prototype activation ({TEMPORAL_KEYS['activations']})",
             edge_color=(SIMILARITY_FORMULA + "; appearance of the retrieved patches "
@@ -903,7 +919,7 @@ def extract_graph():
                         if detail is None:
                             raise RuntimeError(f"No concept_out for {stage}.")
                         info = extract_stage(detail, b, stage)
-                        cache = stage == "stage4"
+                        cache = stage == GRAPH_STAGE
                         write_concept_patches(visual, stage, info, pred, sal, this_frames, window_len,
                                               features=features_for(info) if cache else None,
                                               last_rgb=last_rgb, cache=cache)
@@ -964,12 +980,21 @@ def extract_graph():
                 sink.con.close()
         capture.close()
 
-def require_complete(directory):
+def require_complete(directory, stage=None):
+    """Manifest of a complete graph; with stage, also check the graph was built for it.
+
+    Graphs written before --stage existed have no graph_stage and are stage4."""
     directory = Path(directory)
     manifest = json.loads((directory / "manifest.json").read_text())
     if manifest.get("status") != "complete":
         raise RuntimeError(f"Graph extraction is {manifest.get('status')!r}, not complete. "
                            "Check manifest.json; use a new OUTPUT_DIR for a fresh run.")
+    if stage is not None:
+        built = manifest.get("graph_stage") or ("stage4" if manifest.get("graph_kind", "visual") == "visual"
+                                                else TEMPORAL_STAGE)
+        if built != stage:
+            raise RuntimeError(f"{directory} holds a {built} graph, but --stage is {stage}. "
+                               "Point OUTPUT_DIR at the graph directory for that stage.")
     return manifest
 
 
@@ -1087,9 +1112,9 @@ def build_descriptor_feature_provenance(model, device, ckpt, manifest=None):
             ),
             temporal_selection="last_backbone_step",
             feature_module="frozen_reference_backbone",
-            feature_output_path=["stage4"],
+            feature_output_path=[GRAPH_STAGE],
             feature_layout="BCTHW_last_slice_to_BHWC",
-            spatial_grid="native_stage4_HxW; must match concept grid",
+            spatial_grid=f"native_{GRAPH_STAGE}_HxW; must match concept grid",
             verified=True,
             notes=(
                 "Descriptors use the fixed Kinetics VideoSwin reference, independent of "
@@ -1120,7 +1145,7 @@ def build_descriptor_feature_provenance(model, device, ckpt, manifest=None):
         feature_module=STAGE4_FEATURE_MODULE,
         feature_output_path=list(STAGE4_FEATURE_OUTPUT_PATH),
         feature_layout=STAGE4_FEATURE_LAYOUT,
-        spatial_grid="native_stage4_HxW_matching_concept_grid",
+        spatial_grid=f"native_{GRAPH_STAGE}_HxW_matching_concept_grid",
         verified=True,
         notes=(
             "Descriptors come from the eval model's backbone weights. "
@@ -1134,7 +1159,10 @@ def build_descriptor_feature_provenance(model, device, ckpt, manifest=None):
 
 
 def stage4_features_bhwc(rgb_btchw, info, batch_size, *, capture=None, reference_backbone=None):
-    """Return [B,H,W,C] stage4 last-slice features for descriptor storage."""
+    """Return [B,H,W,C] last-slice features of GRAPH_STAGE for descriptor storage.
+
+    (Named for its original stage4 use; with --stage stage3 it returns the
+    reference backbone's stage3 features, on the stage3 concept grid.)"""
     import torch
     import torch.nn.functional as F
 
@@ -1158,17 +1186,19 @@ def stage4_features_bhwc(rgb_btchw, info, batch_size, *, capture=None, reference
         # Reference targets are always FP32, independently of the saliency AMP mode.
         with torch.inference_mode(), torch.autocast(ref_device.type, enabled=False):
             feats = reference_backbone(video)
-            stage4 = feats["stage4"]
-            if stage4.dim() != 5:
-                raise RuntimeError(f"Frozen reference stage4 must be BCTHW, got {tuple(stage4.shape)}")
-            last = stage4[:, :, -1].float()
+            if GRAPH_STAGE not in feats:
+                raise RuntimeError(f"Frozen reference backbone has no {GRAPH_STAGE} output; keys={list(feats)}")
+            stage_feats = feats[GRAPH_STAGE]
+            if stage_feats.dim() != 5:
+                raise RuntimeError(f"Frozen reference {GRAPH_STAGE} must be BCTHW, got {tuple(stage_feats.shape)}")
+            last = stage_feats[:, :, -1].float()
             if tuple(last.shape[-2:]) != (h, w):
                 last = F.interpolate(last, size=(h, w), mode="bilinear", align_corners=False)
             out = last.permute(0, 2, 3, 1).detach().cpu().numpy()
         if out.shape[0] != batch_size:
             raise RuntimeError("Frozen reference batch size mismatch.")
         if not np.isfinite(out).all():
-            raise ValueError("Non-finite frozen-reference stage4 features.")
+            raise ValueError(f"Non-finite frozen-reference {GRAPH_STAGE} features.")
         return out
     if capture is None:
         raise RuntimeError("stage4_features_bhwc requires capture or reference_backbone.")
@@ -1323,8 +1353,9 @@ def merge_top_matches(old_ids, old_scores, ids, scores, capacity):
     return np.take_along_axis(ids2, order, axis=0), np.take_along_axis(scores, order, axis=0)
 
 
-def require_dense_cache(con, stage="stage4"):
-    fix = ("Run ACTION='cache_similarity'." if stage == "stage4"
+def require_dense_cache(con, stage=None):
+    stage = GRAPH_STAGE if stage is None else stage
+    fix = ("Run ACTION='cache_similarity'." if stage != TEMPORAL_STAGE
            else "Re-run ACTION='extract' with EXTRACT_GRAPHS including 'temporal' into a fresh TEMPORAL_OUTPUT_DIR.")
     if not has_table(con, "prototype_activation_frames") or not has_table(con, "prototype_banks"):
         raise RuntimeError(f"Patch database lacks the dense {stage} activation cache. {fix}")
@@ -1362,7 +1393,8 @@ def positive_rank_counts(metadata, prototype_count):
     return counts
 
 
-def rebuild_rank_cache(con, capacity, stage="stage4"):
+def rebuild_rank_cache(con, capacity, stage=None):
+    stage = GRAPH_STAGE if stage is None else stage
     cutoff = activation_cutoff()
     m = require_dense_cache(con, stage)
     capacity = int(capacity)
@@ -1408,7 +1440,8 @@ def rebuild_rank_cache(con, capacity, stage="stage4"):
     print(f"[{stage}] Indexed up to {capacity} positive matches for {m} prototypes across {count:,} patches; {metadata['eligible_match_count']:,} retained edges, {int(np.count_nonzero(positive_counts == 0))} isolated prototypes.", flush=True)
 
 
-def ensure_rank_cache(directory, con=None, n=None, stage="stage4"):
+def ensure_rank_cache(directory, con=None, n=None, stage=None):
+    stage = GRAPH_STAGE if stage is None else stage
     n = PATCHES_PER_PROTOTYPE if n is None else int(n)
     if n < 1 or int(RANK_CACHE_CAPACITY) < 1 or int(GALLERY_COLUMNS) < 1:
         raise ValueError("PATCHES_PER_PROTOTYPE, RANK_CACHE_CAPACITY and GALLERY_COLUMNS must be positive.")
@@ -1567,7 +1600,7 @@ def cache_similarity(directory):
     import torch
     from torch.utils.data import DataLoader, Subset
     directory = Path(directory).resolve()
-    manifest = require_complete(directory)
+    manifest = require_complete(directory, stage=GRAPH_STAGE)
     if int(manifest.get("top_k", TOP_K)) != TOP_K or int(manifest.get("seed", SEED)) != SEED:
         raise ValueError("Use the original graph's TOP_K and SEED for backfill.")
     con = connect_db(directory/"graph.sqlite")
@@ -1581,8 +1614,8 @@ def cache_similarity(directory):
         pending = con.execute("""SELECT DISTINCT f.* FROM frames f JOIN nodes n ON n.frame_id=f.id
             LEFT JOIN prototype_activation_frames a ON a.frame_id=f.id AND a.stage=n.stage
             LEFT JOIN visual_descriptors d ON d.node_id=n.id
-            WHERE n.stage='stage4' AND (a.frame_id IS NULL OR d.node_id IS NULL OR a.patch_count != n.grid_h*n.grid_w)
-            ORDER BY f.dataset,f.dataset_index""").fetchall()
+            WHERE n.stage=? AND (a.frame_id IS NULL OR d.node_id IS NULL OR a.patch_count != n.grid_h*n.grid_w)
+            ORDER BY f.dataset,f.dataset_index""", (GRAPH_STAGE,)).fetchall()
         if pending:
             ev = load_evaluation()
             ev.train_cfg.set_seed(SEED)
@@ -1667,8 +1700,8 @@ def cache_similarity(directory):
                             return_decoder_diagnostics=False,
                             cached_optical_flow=cached_optical_flow,
                         )
-                    info = extract_stage(result["concept_out"]["stage4"],1,"stage4")
-                    rows = con.execute("SELECT id FROM nodes WHERE frame_id=? AND stage='stage4' ORDER BY row,col",(f["id"],)).fetchall()
+                    info = extract_stage(result["concept_out"][GRAPH_STAGE],1,GRAPH_STAGE)
+                    rows = con.execute("SELECT id FROM nodes WHERE frame_id=? AND stage=? ORDER BY row,col",(f["id"],GRAPH_STAGE)).fetchall()
                     stored = [get_node(con,r[0]) for r in rows]
                     if len(stored) != info["h"]*info["w"]:
                         raise RuntimeError("Stored grid no longer agrees with native model outputs.")
@@ -1694,7 +1727,7 @@ def cache_similarity(directory):
                         capture=capture,
                         reference_backbone=reference_backbone,
                     )
-                    store_frame_cache(con,f["id"],"stage4",[n["id"] for n in stored],info,0,
+                    store_frame_cache(con,f["id"],GRAPH_STAGE,[n["id"] for n in stored],info,0,
                                       features[0],last[0].permute(1,2,0).numpy(),preserve_descriptors=True)
                     con.commit()
                     del result,batch,rgb,last,features,info
@@ -1759,7 +1792,8 @@ def summarize_prototype(patches, descriptors):
     return signature,stats
 
 
-def build_graph(con, directory, n=None, stage="stage4"):
+def build_graph(con, directory, n=None, stage=None):
+    stage = GRAPH_STAGE if stage is None else stage
     n = PATCHES_PER_PROTOTYPE if n is None else int(n)
     m = require_dense_cache(con, stage)
     if n < 1:
@@ -1839,7 +1873,8 @@ def select_prototypes(graph, selection=None):
     unknown = requested-set(graph["prototype_options"])
     if unknown:
         raise ValueError(f"Unknown prototype IDs: {sorted(unknown)}")
-    protos = {f"prototype:stage4:{p}" for p in requested}
+    stage = graph.get("stage", GRAPH_STAGE)
+    protos = {f"prototype:{stage}:{p}" for p in requested}
     edges = [e for e in graph["edges"] if (e["edge_type"]=="prototype_patch" and e["source"] in protos)
              or (e["edge_type"]=="prototype_prototype" and e["source"] in protos and e["target"] in protos)]
     ids = protos|{e["target"] for e in edges if e["edge_type"]=="prototype_patch"}
@@ -1874,7 +1909,7 @@ def write_viewer(directory, con=None, graph=None, n=None):
 
 def serve_graph(directory, patches_per_prototype=None):
     directory = Path(directory).resolve()
-    require_complete(directory)
+    require_complete(directory, stage=GRAPH_STAGE)
     graph = write_viewer(directory, n=patches_per_prototype)
     html = (directory/"graph_viewer.html").read_text().replace('const online=false;','const online=true;').encode('utf-8')
     class Handler(BaseHTTPRequestHandler):
@@ -1933,7 +1968,7 @@ def write_edges_csv(directory, graph):
 
 def export_edges(directory):
     directory = Path(directory)
-    require_complete(directory)
+    require_complete(directory, stage=GRAPH_STAGE)
     ensure_rank_cache(directory)
     with closing(connect_db(directory/'graph.sqlite',readonly=True)) as con:
         graph = build_graph(con,directory)
@@ -1965,7 +2000,7 @@ VIEWER_HTML = r'''<!doctype html>
 <title>Prototype and patch explorer</title><style>
 :root{font-family:system-ui,-apple-system,sans-serif;color:#172236;background:#f4f6fa}*{box-sizing:border-box}body{margin:0}header{background:#fff;padding:18px 24px;border-bottom:1px solid #dce3ec}h1{font-size:23px;margin:0 0 5px}p{line-height:1.5;margin:8px 0}.muted{color:#667489;font-size:12px}.controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin-top:14px}label{display:grid;gap:5px;font-size:12px}button,input,select{font:inherit;border:1px solid #bac7d7;border-radius:6px;background:white;color:inherit;padding:8px}button{cursor:pointer}button:hover{background:#edf3fa}button.primary{background:#244f85;color:white}button:disabled{opacity:.5;cursor:default}button:focus-visible,summary:focus-visible{outline:3px solid #81b8ed}summary{cursor:pointer;border:1px solid #bac7d7;border-radius:6px;padding:8px;min-width:230px;list-style:none}summary::after{content:' ▾';float:right}.picker{position:relative}.picker-pop{position:absolute;left:0;top:44px;width:310px;padding:12px;background:white;border:1px solid #b7c5d8;border-radius:8px;box-shadow:0 12px 32px #17223625;z-index:5}.picker-pop input[type=search]{width:100%;margin:7px 0}.picker-actions{display:flex;gap:8px;margin:4px 0 8px}.picker-actions button{flex:1;padding:6px 8px;font-size:12px}.check{display:flex;align-items:center;gap:8px;padding:5px 2px;font-size:13px;cursor:pointer}.check input{accent-color:#244f85}.prototype-list{max-height:260px;overflow:auto;display:grid;grid-template-columns:1fr 1fr}#status{font-size:13px;padding:11px 24px;border-bottom:1px solid #dce3ec;background:#f9fbfe}.shell{display:grid;grid-template-columns:minmax(0,1fr) 340px}#scene{height:72vh;min-height:480px;position:relative;background:white}canvas{width:100%;height:100%;touch-action:none;display:block}aside{padding:20px;background:#fafbfd;border-left:1px solid #dce3ec;max-height:72vh;overflow:auto}aside h2{font-size:19px;margin:0 0 6px}.metric{padding:12px;margin:12px 0;border:1px solid #dce4ef;background:#fff;border-radius:8px}.metric strong{display:block;font-size:24px;font-weight:650;letter-spacing:-.5px;margin:5px 0}.metric span{font-size:12px;color:#60728a}.metric .title{font-size:13px;color:#244f85;font-weight:600}.metric .empty{font-size:16px;color:#60728a}.crop{max-width:135px;max-height:120px;border-radius:5px;border:1px solid #dce3ec}.frame{position:relative;margin:10px 0}.frame img{width:100%;display:block}.box{position:absolute;border:3px solid #ef6638;pointer-events:none}.pill{display:inline-block;background:#e3ebf5;border:0;margin:3px;padding:5px 7px;font-size:12px}.legend{padding:10px 24px;background:#fff;font-size:12px;border-top:1px solid #dce3ec;line-height:1.8}.gradient{display:inline-block;vertical-align:middle;width:120px;height:10px;margin:0 7px;background:linear-gradient(90deg,#2166ac,#b2182b)}.sal-gradient{background:linear-gradient(90deg,#427ca8,#e29e58,#d15a45)}#tooltip{position:fixed;pointer-events:none;max-width:380px;z-index:20;background:#172236;color:#fff;border-radius:7px;padding:10px 13px;font-size:12px;white-space:pre-line;display:none}code{font-size:11px;word-break:break-all}.patch-gallery{width:min(1480px,96vw);max-width:96vw;max-height:92vh;padding:0;border:1px solid #b7c5d8;border-radius:12px;background:#f5f8fc;color:#172236;box-shadow:0 25px 80px #0004}.patch-gallery::backdrop{background:#101d32aa}.gallery-head{padding:16px 20px;position:sticky;top:0;background:white;z-index:2;border-bottom:1px solid #dce3ec}.gallery-title{display:flex;justify-content:space-between;gap:16px;align-items:center}.gallery-title h2{font-size:19px;margin:0}.gallery-scroll{padding:16px;overflow:auto}.patch-grid{display:grid;grid-template-columns:repeat(var(--gallery-cols,8),minmax(110px,1fr));gap:10px;min-width:600px}.group-title{grid-column:1/-1;padding:12px 0 4px;margin:0;font-size:15px}.gallery-card{border:1px solid #d9e3ef;background:#fff;border-radius:8px;overflow:hidden;padding:8px;text-align:left;min-width:0}.gallery-card:hover{border-color:#356fa7}.gallery-card img,.noimage{width:100%;aspect-ratio:1;object-fit:contain;background:#e9eef5;border-radius:4px;display:block}.noimage{display:flex;align-items:center;justify-content:center;color:#667489;font-size:12px}.gallery-card b{display:block;font-size:12px;margin:6px 0}.gallery-card small{display:block;font-size:10px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#60728a}.badge{font-size:11px;font-weight:650;display:block;margin-bottom:7px;color:#244f85}.links{max-height:200px;overflow:auto}#error{color:#a32c35}.hint{position:absolute;bottom:13px;left:16px;font-size:11px;color:#60728a;background:#ffffffdf;padding:7px 10px;border-radius:5px;pointer-events:none}@media(max-width:850px){.shell{grid-template-columns:1fr}aside{max-height:600px;border-left:0;border-top:1px solid #dce3ec}#scene{height:62vh;min-height:390px}.picker-pop{width:280px}header{padding:16px}.patch-grid{grid-template-columns:repeat(4,minmax(110px,1fr))}}
 </style></head><body>
-<header><h1>Prototype and patch explorer</h1><p class="muted">Stage 4 prototypes and their strongest patch matches. Clusters group patches around a prototype; every prototype pair is connected.</p>
+<header><h1>Prototype and patch explorer</h1><p class="muted"><span id="stageTitle">Stage 4</span> prototypes and their strongest patch matches. Clusters group patches around a prototype; every prototype pair is connected.</p>
 <div class="controls"><label>Prototypes<details id="picker" class="picker"><summary id="pickerSummary">ALL prototypes</summary><div class="picker-pop"><label class="check"><input id="allPrototypes" type="checkbox" checked>ALL prototypes</label><div class="picker-actions"><button type="button" id="selectAllPrototypes">Select all</button><button type="button" id="deselectAllPrototypes">Deselect all</button></div><input id="prototypeSearch" type="search" placeholder="Find a prototype ID…" aria-label="Find prototype ID"><div id="prototypeList" class="prototype-list"></div><p class="muted">Apply your selection with Load neighbourhood.</p></div></details></label>
 <button id="load" class="primary">Load neighbourhood</button><button id="viewPatches">View patches</button><button id="fit">Reset layout</button>
 <label>Edges<select id="edgeMode"><option value="all">All edges</option><option value="selected">Touching selected node</option><option value="matches">Prototype–patch edges</option><option value="prototypes">Prototype–prototype edges</option><option value="none">Hide edges</option></select></label>
@@ -1980,8 +2015,10 @@ const online=false;
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=(n,k=4)=>n==null||!Number.isFinite(n)?'Unavailable':Number(n).toFixed(k);
 const canvas=$('canvas'),ctx=canvas.getContext('2d');
+const STAGE=INITIAL.stage||'stage4',STAGE_LABEL=STAGE.replace(/^stage(\d+)$/,'Stage $1');
+$('stageTitle').textContent=STAGE_LABEL;
 let data=INITIAL,nodes=[],edges=[],byId=new Map(),selected=null,hover=null,drag=null,zoom=1,panX=0,panY=0,width=800,height=600,edgeMin=0,edgeMax=3,clusters=[],dirty=true,pendingAll=true,pendingSet=new Set(INITIAL.prototype_options),requestId=0;
-$('mode').textContent=(online?'Local server · ':'Offline · ')+`N = ${INITIAL.patches_per_prototype} strongest patches per prototype. Rankings cover ${INITIAL.total_stored_patches.toLocaleString()} stored stage 4 patches. Both modes use the same complete prototype graph.`;
+$('mode').textContent=(online?'Local server · ':'Offline · ')+`N = ${INITIAL.patches_per_prototype} strongest patches per prototype. Rankings cover ${INITIAL.total_stored_patches.toLocaleString()} stored ${STAGE_LABEL.toLowerCase()} patches. Both modes use the same complete prototype graph.`;
 function pickerText(){const k=pendingSet.size,m=INITIAL.prototype_options.length;$('pickerSummary').textContent=pendingAll?'ALL prototypes':`${k} prototype${k===1?'':'s'} selected`;$('allPrototypes').checked=pendingAll;$('allPrototypes').indeterminate=!pendingAll&&k>0&&k<m;}
 function renderPicker(){const q=$('prototypeSearch').value.trim();$('prototypeList').innerHTML=INITIAL.prototype_options.filter(p=>String(p).includes(q)).map(p=>`<label class="check"><input type="checkbox" data-prototype="${p}" ${pendingSet.has(p)?'checked':''}>P${p}</label>`).join('');$('prototypeList').querySelectorAll('[data-prototype]').forEach(input=>input.onchange=()=>{const p=Number(input.dataset.prototype);input.checked?pendingSet.add(p):pendingSet.delete(p);pendingAll=pendingSet.size===INITIAL.prototype_options.length;pickerText();});pickerText();}
 function setPrototypeSelection(all){pendingAll=!!all;pendingSet=new Set(pendingAll?INITIAL.prototype_options:[]);renderPicker();}
@@ -1992,7 +2029,7 @@ $('prototypeSearch').oninput=renderPicker;
 document.addEventListener('pointerdown',e=>{if(!$('picker').contains(e.target))$('picker').open=false;});
 function salColor(v){const p=Math.max(0,Math.min(1,v));return p<.5?`rgb(${66+Math.round(p*320)},${124+Math.round(p*68)},${168-Math.round(p*160)})`:`rgb(${226-Math.round((p-.5)*34)},${158-Math.round((p-.5)*136)},${88-Math.round((p-.5)*38)})`;}
 function edgeColor(v,alpha=1){if(v==null||!Number.isFinite(v))return `rgba(128,136,148,${alpha})`;const t=edgeMax>edgeMin?Math.max(0,Math.min(1,(v-edgeMin)/(edgeMax-edgeMin))):.5;return `rgba(${Math.round(33+145*t)},${Math.round(102-78*t)},${Math.round(172-129*t)},${alpha})`;}
-function edgeInfo(e){return `Visual similarity: ${fmt(e.visual_score)}\nStage 4 cosine: ${fmt(e.stage4_cosine)}\nRGB MAE: ${fmt(e.rgb_mae)}\nRGB structure cosine: ${fmt(e.rgb_structure_cosine)}${e.similarity_missing_reason?'\n'+e.similarity_missing_reason:''}`;}
+function edgeInfo(e){return `Visual similarity: ${fmt(e.visual_score)}\n${STAGE_LABEL} feature cosine: ${fmt(e.stage4_cosine)}\nRGB MAE: ${fmt(e.rgb_mae)}\nRGB structure cosine: ${fmt(e.rgb_structure_cosine)}${e.similarity_missing_reason?'\n'+e.similarity_missing_reason:''}`;}
 function visibleEdge(e){const mode=$('edgeMode').value;return mode==='all'||(mode==='selected'&&(e.a===selected||e.b===selected))||(mode==='matches'&&e.edge_type==='prototype_patch')||(mode==='prototypes'&&e.edge_type==='prototype_prototype');}
 function layout(){const prototypes=nodes.filter(n=>n.node_type==='prototype');const cols=Math.max(1,Math.ceil(Math.sqrt(prototypes.length*1.35)));const radius=Math.max(58,Math.sqrt(data.patches_per_prototype)*23);const spacing=2*radius+60;clusters=[];
  prototypes.forEach((p,i)=>{p.x=(i%cols)*spacing;p.y=Math.floor(i/cols)*spacing;p.r=12;clusters.push({p,r:radius+18});});
@@ -2008,12 +2045,12 @@ function loadData(d){data=d;nodes=d.nodes.map(n=>({...n}));byId=new Map(nodes.ma
  $('viewPatches').disabled=ec===0;layout();showDetails();}
 function showDetails(){const n=selected;if(!n){$('details').innerHTML='<h2>No prototypes selected</h2><p class="muted">Choose prototypes above, then load the neighbourhood.</p>';return;}
  if(n.node_type==='prototype'){const s=n.stats,linked=edges.filter(e=>e.edge_type==='prototype_patch'&&e.source===n.id).sort((a,b)=>a.rank-b.rank),exemplar=byId.get(n.exemplar_patch_id);const sal=s.mean_saliency_percentile==null?'Unavailable':`${fmt(s.mean_saliency_percentile,2)} ± ${fmt(s.std_saliency_percentile,2)}`;
- $('details').innerHTML=`<h2>Prototype ${n.prototype_id}</h2><p class="muted">Stage 4 · ${s.patch_count} strongest-activation patches</p><div class="metric"><div class="title">Pairwise visual similarity</div><strong class="${s.mean_pairwise_visual_similarity==null?'empty':''}">${fmt(s.mean_pairwise_visual_similarity)}</strong><span>Mean across ${s.valid_pair_count} / ${s.total_pair_count} unordered patch pairs${s.total_pair_count===0?' · at least 2 patches needed':''}</span></div><div class="metric"><div class="title">Saliency percentile · mean ± std</div><strong class="${s.mean_saliency_percentile==null?'empty':''}">${sal}</strong><span>Within-frame percentiles (0–100)<br>Population standard deviation · ${s.patch_count} patches</span></div>${exemplar?.crop_image?`<p class="muted">Strongest-activation exemplar</p><img class="crop" src="${exemplar.crop_image}" alt="Strongest patch for prototype ${n.prototype_id}">`:''}<p><button id="prototypeGallery" class="primary">View patches for P${n.prototype_id}</button></p><p class="muted">Statistics use exactly the N connected patches. The pairwise mean compares patches with one another; edge colours compare them with the prototype's mean visual signature.</p><p class="muted">A strongest match may be forward-inactive. All patch occurrences are eligible, including those from the same frame or video.</p><p><b>Connected patches</b></p><div class="links">${linked.map(e=>`<p><button class="pill" data-select="${esc(e.target)}">#${e.rank} · patch ${e.b.patch_id}</button><span class="muted"> activation ${fmt(e.activation)} · ${e.forward_valid?'valid':'inactive'}<br>Visual similarity ${fmt(e.visual_score)}</span></p>`).join('')}</div>`;
+ $('details').innerHTML=`<h2>Prototype ${n.prototype_id}</h2><p class="muted">${STAGE_LABEL} · ${s.patch_count} strongest-activation patches</p><div class="metric"><div class="title">Pairwise visual similarity</div><strong class="${s.mean_pairwise_visual_similarity==null?'empty':''}">${fmt(s.mean_pairwise_visual_similarity)}</strong><span>Mean across ${s.valid_pair_count} / ${s.total_pair_count} unordered patch pairs${s.total_pair_count===0?' · at least 2 patches needed':''}</span></div><div class="metric"><div class="title">Saliency percentile · mean ± std</div><strong class="${s.mean_saliency_percentile==null?'empty':''}">${sal}</strong><span>Within-frame percentiles (0–100)<br>Population standard deviation · ${s.patch_count} patches</span></div>${exemplar?.crop_image?`<p class="muted">Strongest-activation exemplar</p><img class="crop" src="${exemplar.crop_image}" alt="Strongest patch for prototype ${n.prototype_id}">`:''}<p><button id="prototypeGallery" class="primary">View patches for P${n.prototype_id}</button></p><p class="muted">Statistics use exactly the N connected patches. The pairwise mean compares patches with one another; edge colours compare them with the prototype's mean visual signature.</p><p class="muted">A strongest match may be forward-inactive. All patch occurrences are eligible, including those from the same frame or video.</p><p><b>Connected patches</b></p><div class="links">${linked.map(e=>`<p><button class="pill" data-select="${esc(e.target)}">#${e.rank} · patch ${e.b.patch_id}</button><span class="muted"> activation ${fmt(e.activation)} · ${e.forward_valid?'valid':'inactive'}<br>Visual similarity ${fmt(e.visual_score)}</span></p>`).join('')}</div>`;
  $('prototypeGallery').onclick=()=>openGallery([n.prototype_id]);
  }else{const links=edges.filter(e=>e.edge_type==='prototype_patch'&&e.target===n.id).sort((a,b)=>b.activation-a.activation);const frame=data.image_pool[String(n.frame_id)];$('details').innerHTML=`<h2>Patch ${n.patch_id}</h2><p>${esc(n.dataset)} / ${esc(n.video)} / ${esc(n.target_name)}</p><p class="muted">${esc(n.stage)} · row ${n.row}, column ${n.col} · ${n.grid_h} × ${n.grid_w} grid</p>${n.crop_image?`<img class="crop" src="${n.crop_image}" alt="Patch crop">`:''}${frame?`<div class="frame"><img src="${frame}" alt="Full frame"><div class="box" style="left:${100*n.col/n.grid_w}%;top:${100*n.row/n.grid_h}%;width:${100/n.grid_w}%;height:${100/n.grid_h}%"></div></div>`:''}<div class="metric"><div class="title">Within-frame saliency percentile</div><strong>${fmt(n.pred_percentile*100,2)}</strong><span>Predicted score ${fmt(n.pred_score,5)}${n.gt_percentile==null?'':` · GT percentile ${fmt(n.gt_percentile*100,2)}`}</span></div><p><b>Connected prototypes</b></p>${links.map(e=>`<p><button class="pill" data-select="${esc(e.source)}">P${e.prototype_id}</button><span class="muted">rank #${e.rank} · activation ${fmt(e.activation)}<br>Visual similarity ${fmt(e.visual_score)} · ${e.forward_valid?'forward-valid':'forward-inactive'}</span></p>`).join('')}<p class="muted">Candidate IDs: ${n.topk_ids.join(', ')}<br>Forward-valid IDs: ${n.active_ids.join(', ')||'none'}</p><p class="muted">Source: <code>${esc(n.source_path)}</code></p>`;}
  $('details').querySelectorAll('[data-select]').forEach(b=>b.onclick=()=>selectNode(b.dataset.select));dirty=true;}
 function selectNode(id){selected=byId.get(id)||null;showDetails();}
-function filterSnapshot(selection){if(selection==null)return INITIAL;const allowed=new Set(selection.map(p=>'prototype:stage4:'+p));const ee=INITIAL.edges.filter(e=>e.edge_type==='prototype_patch'?allowed.has(e.source):allowed.has(e.source)&&allowed.has(e.target));const ids=new Set(allowed);for(const e of ee)if(e.edge_type==='prototype_patch')ids.add(e.target);return {...INITIAL,nodes:INITIAL.nodes.filter(n=>ids.has(n.id)),edges:ee,selected_prototypes:selection};}
+function filterSnapshot(selection){if(selection==null)return INITIAL;const allowed=new Set(selection.map(p=>'prototype:'+STAGE+':'+p));const ee=INITIAL.edges.filter(e=>e.edge_type==='prototype_patch'?allowed.has(e.source):allowed.has(e.source)&&allowed.has(e.target));const ids=new Set(allowed);for(const e of ee)if(e.edge_type==='prototype_patch')ids.add(e.target);return {...INITIAL,nodes:INITIAL.nodes.filter(n=>ids.has(n.id)),edges:ee,selected_prototypes:selection};}
 async function fetchNeighborhood(){const selection=pendingAll?null:[...pendingSet].sort((a,b)=>a-b);const request=++requestId;$('picker').open=false;$('load').disabled=true;try{let result;if(online){$('status').textContent='Loading selected prototypes and their connected patches…';const r=await fetch('/api/graph?'+new URLSearchParams({prototypes:selection==null?'ALL':selection.join(',')}));result=await r.json();if(!r.ok)throw Error(result.error||'Could not load graph');}else result=filterSnapshot(selection);if(request===requestId)loadData(result);}catch(e){if(request===requestId)$('status').textContent=e.message;}finally{if(request===requestId)$('load').disabled=false;}}
 let galleryReturnFocus=null;
 function openGallery(prototypeIds=null){galleryReturnFocus=document.activeElement;const requested=prototypeIds==null?null:new Set(prototypeIds);const prototypes=nodes.filter(n=>n.node_type==='prototype'&&(!requested||requested.has(n.prototype_id)));const groups=new Map(prototypes.map(p=>[p.id,[]]));for(const e of edges)if(e.edge_type==='prototype_patch'&&groups.has(e.source))groups.get(e.source).push(e);let count=0;const seen=new Set(),cards=[];
@@ -2191,6 +2228,31 @@ def selftest():
         assert not con.execute("SELECT 1 FROM prototype_patches WHERE activation<=0").fetchone()
         assert proto[0]["stats"]["mean_saliency_percentile"] is None
         con.close()
+    # Stage3 graph: same pipeline on the stage3 bank label and grid.
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        saved_stage = GRAPH_STAGE
+        try:
+            set_graph_stage('stage3')
+            con, a, _ = _selftest_fixture(d, stage='stage3')
+            rebuild_rank_cache(con, 5)
+            g3 = build_graph(con, d, n=3)
+            assert g3['stage'] == 'stage3' and g3['activation_source'] == 'visual_activations'
+            assert all(n['id'].startswith('prototype:stage3:') for n in g3['nodes'] if n['node_type'] == 'prototype')
+            f3 = select_prototypes(g3, [1, 3])
+            assert len([n for n in f3['nodes'] if n['node_type'] == 'prototype']) == 2
+            write_viewer(d, con, graph=g3)
+            assert 'prototype:stage3:' in (d/'graph_viewer.html').read_text()
+            dump_json(d/'manifest.json', {'status': 'complete', 'graph_stage': 'stage3'})
+            require_complete(d, stage='stage3')
+            try:
+                require_complete(d, stage='stage4')
+                raise AssertionError('stage3 graph accepted as stage4')
+            except RuntimeError:
+                pass
+            con.close()
+        finally:
+            set_graph_stage(saved_stage)
     # Temporal graph: same ranking/graph on its own stage label, no HTML viewer.
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -2234,11 +2296,16 @@ def selftest():
         except RuntimeError as exc:
             assert 'missing' in str(exc)
     print('PASS: exact streaming top-N vs brute force; deterministic ties; all prototypes; shared patches; '
-          'two edge types; pairwise similarity; mean ± population SD; sparse positive-only groups; filtering; offline HTML; incomplete-cache detection; preserved original nodes; temporal graph outputs'+('; temporal output parsing.' if torch is not None else ' (temporal output parsing skipped: no torch).'))
+          'two edge types; pairwise similarity; mean ± population SD; sparse positive-only groups; filtering; offline HTML; incomplete-cache detection; preserved original nodes; stage3 graph; temporal graph outputs'+('; temporal output parsing.' if torch is not None else ' (temporal output parsing skipped: no torch).'))
 
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(description="Generate/view the prototype graph; ACTION is configured in SETTINGS.")
+    parser.add_argument(
+        '--stage', choices=GRAPH_STAGE_CHOICES, default='stage4',
+        help='Visual prototype bank and patch grid to build the graph from (default: stage4). '
+             'Use a separate OUTPUT_DIR for each stage.',
+    )
     parser.add_argument(
         '--serve-patch-per-prot', type=int, default=None, metavar='N',
         help='With ACTION=serve, build the browser graph using only the first N positive-activation-ranked patches per prototype. Defaults to PATCHES_PER_PROTOTYPE in SETTINGS; groups with fewer matches stay smaller.',
@@ -2252,10 +2319,22 @@ def parse_arguments(argv=None):
     return args
 
 
+def set_graph_stage(stage):
+    """Point every stage-dependent setting at the chosen visual bank."""
+    global GRAPH_STAGE, STAGES, STAGE4_FEATURE_OUTPUT_PATH
+    if stage not in GRAPH_STAGE_CHOICES:
+        raise ValueError(f"--stage must be one of {GRAPH_STAGE_CHOICES}")
+    GRAPH_STAGE = stage
+    STAGES = (stage,)
+    STAGE4_FEATURE_OUTPUT_PATH = (stage,)  # model_backbone descriptor capture
+
+
 def main():
     args = parse_arguments()
+    set_graph_stage(args.stage)
+    print(f"Graph stage: {GRAPH_STAGE}; OUTPUT_DIR={OUTPUT_DIR}", flush=True)
     actions = {'extract':extract_graph,'cache_similarity':lambda:cache_similarity(OUTPUT_DIR),
-               'view':lambda:(require_complete(OUTPUT_DIR),write_viewer(OUTPUT_DIR)),
+               'view':lambda:(require_complete(OUTPUT_DIR, stage=GRAPH_STAGE),write_viewer(OUTPUT_DIR)),
                'serve':lambda:serve_graph(OUTPUT_DIR, patches_per_prototype=args.serve_patch_per_prot),'export_edges':lambda:export_edges(OUTPUT_DIR),
                'temporal_graph':lambda:(require_complete(TEMPORAL_OUTPUT_DIR),write_temporal_outputs(TEMPORAL_OUTPUT_DIR)),
                'selftest':selftest}

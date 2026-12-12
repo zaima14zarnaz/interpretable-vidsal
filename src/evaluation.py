@@ -7,25 +7,65 @@ optional TemporalFlowCache for validation.
 
 Edit the module-level constants below (especially CHECKPOINT_PATH) and run:
 
-    python evaluation.py
+    python evaluation.py                              # final predicted map
+    python evaluation.py --stage_map_eval stage4      # stage-4 gate map
+    python evaluation.py --stage_map_eval stage3      # stage-3 gate map
+    python evaluation.py --stage_map_eval M_tmp       # stage-4 temporal priority alone
+    python evaluation.py --stage_map_eval M_vis       # stage-4 visual priority alone
+    python evaluation.py --stage_map_eval M_pos       # stage-4 position prior alone
+
+--stage_map_eval stage3|stage4 scores a decoder gate instead of the final map:
+the last frame's gate (prediction_out["stage_patch_priority_gates"][stage], the
+same map the decoder multiplies into that stage) is upsampled bilinearly to the
+output size, blurred with a Gaussian (STAGE_MAP_BLUR_SIGMA) and min-max scaled
+to [0, 1] per sample. That map replaces saliency_map (and saliency_logits) in
+the decoder output, so train.validate_one_epoch scores it with the same
+CC/SIM/NSS code as the final map. The reported loss is then the training loss
+evaluated on the gate map and is not comparable to the final-map loss.
+
+--stage_map_eval M_vis|M_tmp|M_pos scores one source's stage-4 priority map
+before the source weights are applied, with the same post-processing as the
+gate maps. The gate is sum_s w_s * M_s (scaled to frame mean 1), so M_s is
+recovered as source_contributions / source_weights, up to one positive factor
+per frame that the min-max scaling removes. It cannot be combined with
+--gate_ablation.
+
+--gate_ablation intervenes on the gate of the --ablation_stages decoder blocks
+(default stage4 only) and scores the resulting map (causal test):
+    none       no intervention
+    uniform    gate = 1 at every patch (no spatial gating; each source's
+               contribution set to 1/3 so seed_from_mask blocks see the same)
+    shuffle    gate cells randomly permuted within each frame (same values,
+               spatial layout destroyed; seeded by SEED)
+    visual / temporal / position, or a comma list such as visual,temporal
+               remove those sources and renormalise the source weights over
+               the rest (the model's own ablated_sources mechanism, applied to
+               the selected stages only)
+
+    python evaluation.py --gate_ablation uniform
+    python evaluation.py --gate_ablation visual --ablation_stages stage4
+    python evaluation.py --gate_ablation uniform --ablation_stages stage3,stage4
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+from contextlib import contextmanager
 
 # Reduce CUDA fragmentation (must be set before the first CUDA allocation).
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from model.model import ExplainableVidSalModel
+from model.model import ExplainableVidSalModel, _unwrap_model
 from pre_process.collate import video_saliency_collate_fn
 from pre_process.dataloader import DatasetLoader
 
@@ -41,7 +81,7 @@ CHECKPOINT_PATH = (
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/empty_prot_ckpt.pth"
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/random_prot_ckpt.pth"
     # "/data/quantization/zaima/videosal_datasets/dhf1k/proto_replaced/projection/projected_best_dhf1k.pth"
-    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k.pth"
+    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_non_interpretable.pth"
     # "/data/quantization/zaima/videosal_datasets/dhf1k/proto_replaced/projection/projected_best_dhf1k.pth"
 )
 VAL_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/val"  # "/data/quantization/zaima/videosal_datasets/ucfsports/testing"
@@ -67,6 +107,396 @@ VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE = (
 )
 VISUAL_CLUSTER_SEED = train_cfg.VISUAL_CLUSTER_SEED
 TEMPORAL_VAL_SPLIT = "val"
+
+# --stage_map_eval post-processing for the stage3 / stage4 gate maps.
+# M_* are single-source stage-4 maps: name -> source in GATE_SOURCES.
+SOURCE_MAPS = {"M_vis": "visual", "M_tmp": "temporal", "M_pos": "position"}
+STAGE_MAP_CHOICES = ("final", "stage3", "stage4", *SOURCE_MAPS)
+# Gaussian blur sigma as a fraction of the output map width (0 = no blur).
+STAGE_MAP_BLUR_SIGMA = 0.02
+_MAP_EPS = 1e-8
+
+GATE_SOURCES = ("visual", "temporal", "position")
+
+# Decoder settings that change the architecture or forward pass. They are read
+# from the checkpoint's saved model_config, so a checkpoint is always evaluated
+# the way it was trained, whatever train.py is set to now. A key missing from an
+# older checkpoint gets the ExplainableVidSalModel default.
+CHECKPOINT_DECODER_KEYS = {
+    "strict_gated_decoder": False,
+    "mask_only_decoder": False,
+    "prototype_spatial_mask_strength": 1.0,
+    "fine_unary_mask_strength": 1.0,
+    "stage2_backbone_fusion_enabled": False,
+    "stage3_refine_max_factor": None,
+}
+GATE_INTERVENTIONS = ("none", "uniform", "shuffle")
+
+
+def _gaussian_blur(maps: torch.Tensor, sigma_px: float) -> torch.Tensor:
+    """Separable Gaussian blur of [B,1,H,W] maps (reflect padding)."""
+    if sigma_px <= 0:
+        return maps
+    radius = max(1, int(round(3.0 * sigma_px)))
+    radius = min(radius, maps.shape[-2] - 1, maps.shape[-1] - 1)
+    x = torch.arange(-radius, radius + 1, device=maps.device, dtype=maps.dtype)
+    kernel = torch.exp(-0.5 * (x / sigma_px) ** 2)
+    kernel = kernel / kernel.sum()
+    maps = F.pad(maps, (radius, radius, 0, 0), mode="reflect")
+    maps = F.conv2d(maps, kernel.view(1, 1, 1, -1))
+    maps = F.pad(maps, (0, 0, radius, radius), mode="reflect")
+    return F.conv2d(maps, kernel.view(1, 1, -1, 1))
+
+
+def stage_gate_saliency(
+    pred_out: Dict[str, Any], stage: str, blur_sigma: float = STAGE_MAP_BLUR_SIGMA
+) -> torch.Tensor:
+    """Post-processed last-frame gate of ``stage``, shaped like saliency_map.
+
+    gate (patch grid, frame mean 1) -> bilinear upsample to the output size
+    -> Gaussian blur -> per-sample min-max to [0, 1]."""
+    gates = pred_out.get("stage_patch_priority_gates") or {}
+    if stage not in gates or not torch.is_tensor(gates[stage]):
+        raise KeyError(
+            f"No {stage} gate in prediction_out['stage_patch_priority_gates'] "
+            f"(available: {sorted(gates)}). Is the {stage} decoder block gated?"
+        )
+    return _patch_map_to_saliency(gates[stage], pred_out["saliency_map"], blur_sigma)
+
+
+def _patch_map_to_saliency(
+    gate: torch.Tensor, ref: torch.Tensor, blur_sigma: float = STAGE_MAP_BLUR_SIGMA
+) -> torch.Tensor:
+    """Last frame of a [B, ..., h, w] patch map, post-processed to ref's shape."""
+    batch, (out_h, out_w) = ref.shape[0], ref.shape[-2:]
+    # [B, ..., h, w] -> last frame [B, 1, h, w]
+    gate = gate.reshape(batch, -1, gate.shape[-2], gate.shape[-1])[:, -1:]
+    gate = gate.to(device=ref.device, dtype=torch.float32)
+    maps = F.interpolate(gate, size=(out_h, out_w), mode="bilinear", align_corners=False)
+    maps = _gaussian_blur(maps, blur_sigma * out_w)
+    flat = maps.flatten(1)
+    lo = flat.min(dim=1, keepdim=True).values
+    hi = flat.max(dim=1, keepdim=True).values
+    maps = ((flat - lo) / (hi - lo).clamp_min(_MAP_EPS)).view_as(maps)
+    return maps.reshape(ref.shape).to(ref.dtype)
+
+
+# Filled while a M_vis / M_tmp / M_pos map is scored (printed and saved).
+SOURCE_MAP_CHECK: Dict[str, Any] = {}
+
+
+def _source_priority_map(result: Dict[str, Any], source: str) -> torch.Tensor:
+    """Last-frame M_s of one source, [B, H, W], from a _source_weighted_priority result."""
+    weights = result["source_weights"].detach()[:, -1].float()  # [B, 3, H, W]
+    contrib = result["source_contributions"].detach()[:, -1].float()
+    maps = contrib / weights.clamp_min(_MAP_EPS)
+    index = GATE_SOURCES.index(source)
+    chosen = maps[:, index]
+
+    # Every M_s sums to 1 over the frame, so the three recovered maps must have
+    # the same mean (the frame's gate scale). A mismatch means M_s is not what
+    # contribution / weight gives in this model.
+    means = maps.mean(dim=(-2, -1))  # [B, 3]
+    spread = (means.max(dim=1).values / means.min(dim=1).values.clamp_min(_MAP_EPS)) - 1
+    flat = chosen.flatten(1)
+    is_flat = flat.std(dim=1) <= 1e-4 * flat.mean(dim=1).abs()
+    check = SOURCE_MAP_CHECK
+    check["frames"] += len(chosen)
+    check["flat_frames"] += int(is_flat.sum())
+    check["mean_mismatch_frames"] += int((spread > 0.02).sum())
+    check["min_weight"] = min(check["min_weight"], float(weights[:, index].min()))
+    check["max_weight"] = max(check["max_weight"], float(weights[:, index].max()))
+    return chosen
+
+
+@contextmanager
+def _evaluate_source_map(model, name: str) -> Iterator[None]:
+    """Make the decoder return one source's stage-4 priority map (M_*) as its map."""
+    source = SOURCE_MAPS[name]
+    block = _gated_blocks(model, ("stage4",))["stage4"]
+    decoder = _unwrap_model(model).saliency_prediction
+    original_priority = block._source_weighted_priority
+    original_forward = decoder.forward
+    captured = []
+    SOURCE_MAP_CHECK.clear()
+    SOURCE_MAP_CHECK.update(
+        source=source, frames=0, flat_frames=0, mean_mismatch_frames=0,
+        min_weight=float("inf"), max_weight=0.0,
+    )
+
+    def capture_priority(*args, **kwargs):
+        result, token_modality = original_priority(*args, **kwargs)
+        captured.append(_source_priority_map(result, source))
+        return result, token_modality
+
+    def forward_with_source_map(*args, **kwargs):
+        captured.clear()
+        out = original_forward(*args, **kwargs)
+        if len(captured) != 1:
+            raise RuntimeError(
+                f"Expected one stage-4 _source_weighted_priority call per forward, "
+                f"got {len(captured)}."
+            )
+        return _with_replaced_map(out, _patch_map_to_saliency(captured[0], out["saliency_map"]))
+
+    block._source_weighted_priority = capture_priority
+    decoder.forward = forward_with_source_map
+    try:
+        yield
+    finally:
+        del decoder.forward  # back to the class methods
+        del block._source_weighted_priority
+    check = SOURCE_MAP_CHECK
+    print(
+        f"  {name} check | frames={check['frames']} | flat maps={check['flat_frames']} | "
+        f"{source} weight (all patches) {check['min_weight']:.4f} to {check['max_weight']:.4f}"
+    )
+    if check["mean_mismatch_frames"]:
+        print(
+            f"  WARNING: in {check['mean_mismatch_frames']} of {check['frames']} frames the "
+            "recovered M_vis, M_tmp and M_pos do not share one scale; check that "
+            "source_contributions = source_weights * M in _source_weighted_priority."
+        )
+
+
+def _with_replaced_map(out: Dict[str, Any], new_map: torch.Tensor) -> Dict[str, Any]:
+    """Copy of the decoder output with new_map as saliency_map / saliency_logits."""
+    out = dict(out)
+    out["final_saliency_map"] = out["saliency_map"]
+    out["saliency_map"] = new_map
+    out["saliency_logits"] = torch.logit(
+        new_map.float().clamp(1e-6, 1 - 1e-6)
+    ).to(new_map.dtype)
+    return out
+
+
+@contextmanager
+def evaluate_stage_map(model, stage: str) -> Iterator[None]:
+    """Make the decoder return the post-processed ``stage`` gate as its map.
+
+    No-op for stage == "final". Only the decoder's returned saliency_map and
+    saliency_logits are replaced; the gates and every other output are unchanged."""
+    if stage == "final":
+        yield
+        return
+    if stage in SOURCE_MAPS:
+        with _evaluate_source_map(model, stage):
+            yield
+        return
+    decoder = _unwrap_model(model).saliency_prediction
+    original_forward = decoder.forward
+
+    def forward_with_stage_map(*args, **kwargs):
+        out = original_forward(*args, **kwargs)
+        return _with_replaced_map(out, stage_gate_saliency(out, stage))
+
+    decoder.forward = forward_with_stage_map
+    try:
+        yield
+    finally:
+        del decoder.forward  # back to the class method
+
+
+def _parse_gate_ablation(value: str) -> Tuple[str, ...]:
+    """'none' | 'uniform' | 'shuffle' | comma list of gate sources."""
+    value = value.strip().lower()
+    if value in GATE_INTERVENTIONS:
+        return (value,)
+    names = tuple(dict.fromkeys(v.strip() for v in value.split(",") if v.strip()))
+    unknown = set(names) - set(GATE_SOURCES)
+    if not names or unknown:
+        raise argparse.ArgumentTypeError(
+            f"--gate_ablation must be one of {GATE_INTERVENTIONS} or a comma list "
+            f"of {GATE_SOURCES}; got {value!r}"
+        )
+    if set(names) == set(GATE_SOURCES):
+        raise argparse.ArgumentTypeError(
+            "Removing all three sources leaves no gate; use --gate_ablation uniform."
+        )
+    return names
+
+
+def _parse_stages(value: str) -> Tuple[str, ...]:
+    stages = tuple(dict.fromkeys(v.strip() for v in value.split(",") if v.strip()))
+    if not stages or set(stages) - {"stage3", "stage4"}:
+        raise argparse.ArgumentTypeError(
+            f"--ablation_stages takes stage3, stage4 or stage3,stage4; got {value!r}"
+        )
+    return stages
+
+
+def _gated_blocks(model, stages: Tuple[str, ...]) -> Dict[str, Any]:
+    blocks = _unwrap_model(model).saliency_prediction.fusion_blocks
+    out = {}
+    for stage in stages:
+        if stage not in blocks:
+            raise KeyError(f"No decoder block for {stage}.")
+        block = blocks[stage]
+        if not getattr(block, "source_weighted_gate", False):
+            raise ValueError(
+                f"The {stage} decoder block has no source-weighted gate; "
+                "this ablation needs one."
+            )
+        out[stage] = block
+    return out
+
+
+def _intervened_gate(result: Dict[str, Any], mode: str, generator) -> Dict[str, Any]:
+    """Replace the gate in a _source_weighted_priority result (uniform / shuffle).
+
+    The gate, its distribution and the per-source contributions are changed
+    consistently; concept scores, weights and maps are left as computed."""
+    gate = result["patch_priority_gate"]  # [B, T, H, W], frame mean 1
+    B, T, H, W = gate.shape
+    contrib = result["source_contributions"]  # [B, T, 3, H, W], sums to gate
+    if mode == "uniform":
+        new_gate = torch.ones_like(gate)
+        new_contrib = torch.full_like(contrib, 1.0 / contrib.shape[2])
+    else:  # shuffle: one random cell permutation per (batch, frame)
+        perm = torch.stack(
+            [
+                torch.randperm(H * W, generator=generator)
+                for _ in range(B * T)
+            ]
+        ).view(B, T, H * W).to(gate.device)
+        new_gate = gate.flatten(2).gather(2, perm).view_as(gate)
+        flat = contrib.flatten(3)
+        new_contrib = flat.gather(
+            3, perm.unsqueeze(2).expand(-1, -1, flat.shape[2], -1)
+        ).view_as(contrib)
+    out = dict(result)
+    out["patch_priority_gate"] = new_gate
+    out["priority_mask"] = new_gate.unsqueeze(1)
+    out["patch_priority_distribution"] = new_gate / float(H * W)
+    out["patch_priority_map"] = out["patch_priority_distribution"]
+    out["source_contributions"] = new_contrib
+    out["gate_intervention"] = mode
+    return out
+
+
+# Filled by gate_ablation(): per stage, evidence that the intervention ran.
+GATE_ABLATION_CHECK: Dict[str, Dict[str, Any]] = {}
+
+
+def _block_mask_strength(block) -> Optional[float]:
+    name = (
+        "prototype_spatial_mask_strength"
+        if getattr(block, "priority_mode", None) == "pairwise"
+        else "fine_unary_mask_strength"
+    )
+    value = getattr(block, name, None)
+    return None if value is None else float(value)
+
+
+def _record_check(check: Dict[str, Any], before: Dict[str, Any], after: Dict[str, Any],
+                  ablation: Tuple[str, ...]) -> None:
+    """Accumulate per-call evidence that the gate was really changed."""
+    g0 = before["patch_priority_gate"].detach().float()
+    g1 = after["patch_priority_gate"].detach().float()
+    check["calls"] += 1
+    check["gate_std_before"] += float(g0.std(dim=(-2, -1)).mean())
+    check["gate_std_after"] += float(g1.std(dim=(-2, -1)).mean())
+    if ablation[0] == "uniform":
+        check["max_abs_gate_minus_1"] = max(
+            check["max_abs_gate_minus_1"], float((g1 - 1).abs().max())
+        )
+    elif ablation[0] == "shuffle":
+        flat0, flat1 = g0.flatten(2), g1.flatten(2)
+        check["max_sorted_value_diff"] = max(
+            check["max_sorted_value_diff"],
+            float((flat0.sort(-1).values - flat1.sort(-1).values).abs().max()),
+        )
+        check["cells_moved"] += float((flat0 != flat1).float().mean())
+    else:
+        weights = after["source_weights"].detach().float()  # [B, T, 3, H, W]
+        for name in ablation:
+            index = GATE_SOURCES.index(name)
+            check["max_removed_source_weight"] = max(
+                check["max_removed_source_weight"], float(weights[:, :, index].max())
+            )
+
+
+def _finish_checks(ablation: Tuple[str, ...]) -> None:
+    """Average the evidence and fail loudly if an intervention did not happen."""
+    for stage, check in GATE_ABLATION_CHECK.items():
+        calls = check["calls"]
+        if calls == 0:
+            raise RuntimeError(
+                f"Gate ablation at {stage} never ran: the decoder did not call "
+                "_source_weighted_priority (wrapped or compiled model?). "
+                "These metrics are the unablated model's."
+            )
+        for key in ("gate_std_before", "gate_std_after", "cells_moved"):
+            check[key] /= calls
+        problems = []
+        if ablation[0] == "uniform" and check["max_abs_gate_minus_1"] > 1e-5:
+            problems.append("gate is not 1 everywhere")
+        if ablation[0] == "shuffle":
+            if check["max_sorted_value_diff"] > 1e-5:
+                problems.append("shuffled gate does not hold the same values")
+            if check["cells_moved"] < 0.5:
+                problems.append("fewer than half the cells moved")
+        if ablation[0] not in GATE_INTERVENTIONS and check["max_removed_source_weight"] > 1e-6:
+            problems.append("a removed source still has weight")
+        check["ok"] = not problems
+        check["problems"] = problems
+        status = "OK" if not problems else "FAILED: " + "; ".join(problems)
+        print(
+            f"  Gate ablation check {stage}: {status} | calls={calls} | "
+            f"gate std {check['gate_std_before']:.4f} -> {check['gate_std_after']:.4f} | "
+            f"mask strength s={check['mask_strength']} | seed_from_mask={check['seed_from_mask']}"
+        )
+        if problems:
+            raise RuntimeError(f"Gate ablation at {stage} failed its check: {problems}")
+
+
+@contextmanager
+def gate_ablation(model, ablation: Tuple[str, ...], stages: Tuple[str, ...]) -> Iterator[None]:
+    """Intervene on the gate of the given decoder stages for the duration.
+
+    Every call of the stages' _source_weighted_priority is wrapped so that the
+    change can be verified afterwards (GATE_ABLATION_CHECK, printed and saved)."""
+    GATE_ABLATION_CHECK.clear()
+    if ablation == ("none",):
+        yield
+        return
+    blocks = _gated_blocks(model, stages)
+    intervene = ablation[0] in ("uniform", "shuffle")
+    generator = torch.Generator().manual_seed(SEED)
+    restore = []
+    try:
+        for stage, block in blocks.items():
+            check = GATE_ABLATION_CHECK[stage] = {
+                "calls": 0, "gate_std_before": 0.0, "gate_std_after": 0.0,
+                "max_abs_gate_minus_1": 0.0, "max_sorted_value_diff": 0.0,
+                "cells_moved": 0.0, "max_removed_source_weight": 0.0,
+                "mask_strength": _block_mask_strength(block),
+                "seed_from_mask": bool(getattr(block, "seed_from_mask", False)),
+            }
+            if not intervene:
+                previous = block.ablated_sources
+                block.ablated_sources = tuple(ablation)
+                restore.append(lambda b=block, v=previous: setattr(b, "ablated_sources", v))
+            original = block._source_weighted_priority  # bound class method
+
+            def wrapped(*args, _original=original, _check=check, **kwargs):
+                result, token_modality = _original(*args, **kwargs)
+                if intervene:
+                    changed = _intervened_gate(result, ablation[0], generator)
+                    # Gate before the intervention, for the check. With source
+                    # removal the "before" gate is already the ablated one.
+                    _record_check(_check, result, changed, ablation)
+                    return changed, token_modality
+                _record_check(_check, result, result, ablation)
+                return result, token_modality
+
+            block._source_weighted_priority = wrapped
+            restore.append(lambda b=block: b.__dict__.pop("_source_weighted_priority", None))
+        yield
+    finally:
+        for undo in reversed(restore):
+            undo()
+    _finish_checks(ablation)
 
 
 def _resolve_devices() -> Tuple[torch.device, torch.device]:
@@ -150,9 +580,26 @@ def build_val_loader() -> Tuple[DataLoader, DatasetLoader]:
 @torch.no_grad()
 def evaluate_checkpoint(
     checkpoint_path: str = CHECKPOINT_PATH,
+    stage_map_eval: str = "final",
+    ablation: Tuple[str, ...] = ("none",),
+    ablation_stages: Tuple[str, ...] = ("stage4",),
+    stage3_refine_override: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if stage_map_eval not in STAGE_MAP_CHOICES:
+        raise ValueError(f"stage_map_eval must be one of {STAGE_MAP_CHOICES}")
+    if stage_map_eval in SOURCE_MAPS and ablation != ("none",):
+        raise ValueError(f"--stage_map_eval {stage_map_eval} cannot be combined with --gate_ablation.")
+    SOURCE_MAP_CHECK.clear()
     train_cfg.set_seed(SEED)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    run_name = stage_map_eval
+    if ablation != ("none",):
+        run_name += f"__ablate-{'+'.join(ablation)}@{'+'.join(ablation_stages)}"
+    if stage3_refine_override is not None:
+        run_name += f"__refine-{stage3_refine_override}"
+    output_dir = (
+        OUTPUT_DIR if run_name == "final" else os.path.join(OUTPUT_DIR, run_name)
+    )
+    os.makedirs(output_dir, exist_ok=True)
 
     backbone_device, head_device = _resolve_devices()
     device = head_device
@@ -165,7 +612,32 @@ def evaluate_checkpoint(
         f"top_k={train_cfg.MODEL_TOP_K}"
     )
 
+    checkpoint = train_cfg._read_checkpoint(checkpoint_path)
     model_kwargs = get_model_kwargs()
+    saved_config = checkpoint.get("model_config") or {}
+    decoder_config = {}
+    for key, default in CHECKPOINT_DECODER_KEYS.items():
+        value = saved_config.get(key, default)
+        decoder_config[key] = value
+        if model_kwargs.get(key, default) != value:
+            print(
+                f"Decoder config from checkpoint: {key}={value!r} "
+                f"(train.py currently has {model_kwargs.get(key, default)!r})"
+            )
+        model_kwargs[key] = value
+    if stage3_refine_override is not None:
+        # Test-time switch: evaluate a checkpoint with (or without) the bounded
+        # stage-3 refinement, whatever it was trained with. No parameters change.
+        value = None if stage3_refine_override.lower() == "none" else float(stage3_refine_override)
+        print(f"Override: stage3_refine_max_factor={value!r} "
+              f"(checkpoint was trained with {decoder_config.get('stage3_refine_max_factor')!r})")
+        decoder_config["stage3_refine_max_factor_trained"] = decoder_config.get("stage3_refine_max_factor")
+        decoder_config["stage3_refine_max_factor"] = value
+        model_kwargs["stage3_refine_max_factor"] = value
+    print(
+        "Decoder mode | "
+        + " | ".join(f"{k}={v}" for k, v in decoder_config.items())
+    )
     model = build_model(
         backbone_device, head_device, model_kwargs=model_kwargs
     )
@@ -178,7 +650,6 @@ def evaluate_checkpoint(
     # Same pre-batch bank checks as train.py.
     train_cfg._verify_stage4_patch_cluster_bank(model)
 
-    checkpoint = train_cfg._read_checkpoint(checkpoint_path)
     train_cfg._load_model_checkpoint(model, checkpoint, checkpoint_path)
     train_cfg._verify_patch_cluster_checkpoint_metadata(
         model,
@@ -187,6 +658,23 @@ def evaluate_checkpoint(
         checkpoint_path=checkpoint_path,
     )
     print(f"Evaluating with top_k={model.concept_creations['stage4'].top_k}")
+    if stage_map_eval == "final":
+        print("Scoring: final predicted saliency map")
+    else:
+        what = (
+            f"stage-4 {SOURCE_MAPS[stage_map_eval]} priority map {stage_map_eval}, unweighted"
+            if stage_map_eval in SOURCE_MAPS else f"{stage_map_eval} gate map"
+        )
+        print(
+            f"Scoring: {what} (last frame, bilinear upsample, "
+            f"Gaussian blur sigma={STAGE_MAP_BLUR_SIGMA:g} x width, min-max)"
+        )
+    if ablation != ("none",):
+        what = (
+            f"{ablation[0]} gate" if ablation[0] in GATE_INTERVENTIONS
+            else f"sources removed: {', '.join(ablation)}"
+        )
+        print(f"Gate ablation at {', '.join(ablation_stages)}: {what}")
 
     val_loader, val_dataset = build_val_loader()
     print(
@@ -200,15 +688,18 @@ def evaluate_checkpoint(
     original_map_interval = train_cfg.MAP_SAVE_INTERVAL
     train_cfg.MAP_SAVE_INTERVAL = MAP_SAVE_INTERVAL
     try:
-        val_loss, val_metrics, _ = train_cfg.validate_one_epoch(
-            model,
-            val_loader,
-            device,
-            epoch=int(checkpoint.get("epoch", 0)),
-            output_dir=OUTPUT_DIR,
-            temporal_cache=temporal_cache,
-            temporal_split=TEMPORAL_VAL_SPLIT,
-        )
+        with gate_ablation(model, ablation, ablation_stages), evaluate_stage_map(
+            model, stage_map_eval
+        ):
+            val_loss, val_metrics, _ = train_cfg.validate_one_epoch(
+                model,
+                val_loader,
+                device,
+                epoch=int(checkpoint.get("epoch", 0)),
+                output_dir=output_dir,
+                temporal_cache=temporal_cache,
+                temporal_split=TEMPORAL_VAL_SPLIT,
+            )
     finally:
         train_cfg.MAP_SAVE_INTERVAL = original_map_interval
 
@@ -222,17 +713,32 @@ def evaluate_checkpoint(
         "backbone_device": str(backbone_device),
         "head_device": str(head_device),
         "temporal_concepts_on": TEMPORAL_CONCEPTS_ON,
+        "decoder_config": decoder_config,
+        "stage_map_eval": stage_map_eval,
+        "gate_ablation": list(ablation),
+        "ablation_stages": list(ablation_stages) if ablation != ("none",) else [],
+        "gate_ablation_check": GATE_ABLATION_CHECK or None,
+        "source_map_check": dict(SOURCE_MAP_CHECK) or None,
+        "stage_map_postprocess": (
+            None if stage_map_eval == "final" else {
+                "frame": "last",
+                "upsample": "bilinear",
+                "blur_sigma_fraction_of_width": STAGE_MAP_BLUR_SIGMA,
+                "normalise": "per-sample min-max to [0, 1]",
+                "loss_note": "mean_loss is the training loss on the scored map",
+            }
+        ),
         "mean_loss": float(val_loss),
         "metrics": val_metrics or {},
         "checkpoint_epoch": checkpoint.get("epoch"),
         "evaluated_at": datetime.now().isoformat(timespec="seconds"),
     }
 
-    results_path = os.path.join(OUTPUT_DIR, "evaluation_results.json")
+    results_path = os.path.join(output_dir, "evaluation_results.json")
     with open(results_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
 
-    print("\nEvaluation complete.")
+    print(f"\nEvaluation complete ({run_name}).")
     print(f"  Mean val loss: {val_loss:.6f}")
     if val_metrics is not None:
         print(
@@ -248,8 +754,47 @@ def evaluate_checkpoint(
     return results
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--stage_map_eval",
+        choices=STAGE_MAP_CHOICES,
+        default="final",
+        help="Which map to score: the final prediction, the post-processed "
+             "stage3 / stage4 gate map, or one source's stage-4 priority map "
+             "M_vis / M_tmp / M_pos (default: final).",
+    )
+    parser.add_argument(
+        "--gate_ablation",
+        type=_parse_gate_ablation,
+        default=("none",),
+        help="Gate intervention: none, uniform, shuffle, or a comma list of "
+             "sources to remove (visual, temporal, position). Default: none.",
+    )
+    parser.add_argument(
+        "--ablation_stages",
+        type=_parse_stages,
+        default=("stage4",),
+        help="Decoder stages the ablation applies to (default: stage4).",
+    )
+    parser.add_argument(
+        "--stage3_refine_max_factor",
+        default=None,
+        help="Override the checkpoint's stage3_refine_max_factor at test time "
+             "(a number > 1, or 'none'). Default: use the checkpoint's own setting.",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
-    evaluate_checkpoint(CHECKPOINT_PATH)
+    args = parse_args()
+    evaluate_checkpoint(
+        CHECKPOINT_PATH,
+        stage_map_eval=args.stage_map_eval,
+        ablation=args.gate_ablation,
+        ablation_stages=args.ablation_stages,
+        stage3_refine_override=args.stage3_refine_max_factor,
+    )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,122 @@
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/timm/models/layers/__init__.py:49: FutureWarning: Importing from timm.models.layers is deprecated, please import via timm.layers
+  warnings.warn(f"Importing from {__name__} is deprecated, please import via timm.layers", FutureWarning)
+Using single device: cuda:1 (gpu=1)
+Training phase: initial | epochs=200 | lr=5.0e-05 | weight_decay=1.0e-04
+Run checkpoints will be saved to: training_outputs/ckpts/20261208_163718
+Auxiliary-loss switches | visual_concept_on=True | priority_map_loss_weight=0.1 | top_k=3
+Dense-loss warmup | epochs 1-0: lambda_dense/kl/cc/nss/similarity, side_stage_weights, priority_map_loss_weight, and priority_loss_weight = 0; from epoch 1: restore LOSS_LAMBDA values
+Stage4 prototype-bank coupling | init_from_bank=True | anchor_cls_weight=0.1 | anchor_proto_weight=0.1
+Stage4 fixed patch clusters | dir=/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0 | max_patches_per_prototype=0 | seed=42
+Appearance CSV logging (train-epoch measurements in val_metrics_hw2.csv) | App_loss_patch_count = sum of evaluated stage4 query patches from main training forwards only (one count per query; exclude flips/validation); app_loss = patch-weighted mean of raw stage4 loss_visual_appearance (before visual_appearance weight and before grad-accum scaling). Route into the optimizer: loss_visual_appearance -> w_visual_appearance * loss inside stage4 loss_total_concept -> mean over stages in _aggregate_concept_total_loss -> loss_total (not added again). With four stages, stage4 appearance is divided by 4; weights are not re-scaled to compensate. Prior CSV rows keep their old definitions and are not rewritten.
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/functional.py:505: UserWarning: torch.meshgrid: in an upcoming release, it will be required to pass the indexing argument. (Triggered internally at /pytorch/aten/src/ATen/native/TensorShape.cpp:4382.)
+  return _VF.meshgrid(tensors, **kwargs)  # type: ignore[attr-defined]
+Train: 600 windows (/data/quantization/zaima/videosal_datasets/dhf1k/train) | Val: 1834 windows (/data/quantization/zaima/videosal_datasets/dhf1k/val) | window_len=32
+load model from: /data/quantization/zaima/videoswin/swin_small_patch244_window877_kinetics400_1k.pth
+Stage4 fixed patch-cluster bank | dir=/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0 | fingerprint=c57a4a250a287532dc7ae173dc120bc3be3b4c967f2f49441bef498fa6a11fbc | clusters=561 | full_members=884436 | selected_members=884436 | rgb_descriptor_size=16 | reference_memory_bytes=5439151692 (5187.18 MiB) | max_patches_per_prototype=0 | seed=42
+Visual prototype bank init [stage4] | mode=embedding_mean | pool=71624 | warmstart_steps=300 | before={'top1_cluster_accuracy': 0.16234782338142395, 'mean_cosine_to_own_prototype': 0.7719224095344543} | after={'top1_cluster_accuracy': 0.22774489223957062, 'mean_cosine_to_own_prototype': 0.5402077436447144}
+Initialized saliency bias to logit(0.0177) = -4.0163 for: patch_logit_head
+Backbone fine-tuning enabled | effective_batch_size=4 | micro_batch_size=2 | grad_accum_steps=2 | gradient_checkpointing=True | visual_equiv=off
+Optimizer | trainable tensors=657 | lr=5.0e-05 | weight_decay=1.0e-04 | scheduler T_max=200 eta_min=1.0e-06
+load model from: /data/quantization/zaima/videoswin/swin_small_patch244_window877_kinetics400_1k.pth
+Frozen reference-feature cache | root=/data/quantization/zaima/videosal_datasets/dhf1k/cached_vis_feats | read_only=False | checkpoint=/data/quantization/zaima/videoswin/swin_small_patch244_window877_kinetics400_1k.pth | fingerprint=b781948937ccb5ec… | legacy_compatible=True
+Reference-feature provenance | cache_fp=b781948937ccb5ec… | cluster_status=verified | cluster_fp=b781948937ccb5ec…
+
+Epoch 1/200
+  Restoring dense/CC/SIM/NSS/KL + side-stage + priority losses to LOSS_LAMBDA values.
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/_dynamo/eval_frame.py:1298: UserWarning: torch.utils.checkpoint: the use_reentrant parameter should be passed explicitly. Starting in PyTorch 2.9, calling checkpoint without use_reentrant will raise an exception. use_reentrant=False is recommended, but if you need to preserve the current default behavior, you can pass use_reentrant=True. Refer to docs for more details on the differences between the two variants.
+  return fn(*args, **kwargs)
+pred_saliency: shape=(2, 1, 224, 384) min=-7.7608 max=-3.5270 mean=-4.1203 std=0.2860
+sal_batch: shape=(2, 1, 360, 640) min=0.0000 max=1.0000 mean=0.0118 std=0.0724
+DEBUG features_shape: {'stage1': (2, 96, 16, 56, 96), 'stage2': (2, 192, 16, 28, 48), 'stage3': (2, 384, 16, 14, 24), 'stage4': (2, 768, 16, 7, 12)}
+DEBUG decoder priority mask [stage1] | priority_mask mean/std/min/max=1.0000/0.0586/0.7990/1.2258 | prototype_spatial_mask_strength=1.0000 | prototype_application_position=post_refine
+DEBUG decoder priority mask [stage2] | priority_mask mean/std/min/max=1.0000/0.0719/0.8019/1.2520 | prototype_spatial_mask_strength=1.0000 | prototype_application_position=post_refine
+DEBUG decoder priority mask [stage3] | priority_mask mean/std/min/max=1.0000/0.2379/0.7243/2.1649 | prototype_spatial_mask_strength=1.0000 | prototype_application_position=post_refine
+DEBUG decoder priority mask [stage4] | priority_mask mean/std/min/max=1.0000/0.7887/0.4116/4.2656 | prototype_spatial_mask_strength=1.0000 | prototype_application_position=post_refine
+DEBUG factorized comparison [stage3] | query_norm_mean=0.0038 | key_norm_mean=0.0051 | context_mean=-0.0000 | context_std=0.0000 | context_min=-0.0000 | context_max=0.0000 | total_candidate_weight=336.0000 | spatial_strength=0.1000 | spatial_freq_entropy=2.7726 | spatial_freq_weight_mean=0.6931 | rank=32
+DEBUG factorized comparison [stage4] | query_norm_mean=0.0048 | key_norm_mean=0.0053 | context_mean=0.0000 | context_std=0.0000 | context_min=-0.0000 | context_max=0.0000 | total_candidate_weight=84.0000 | spatial_strength=0.1000 | spatial_freq_entropy=2.7726 | spatial_freq_weight_mean=0.6931 | rank=32
+patch-priority map [stage1] | mean=1.000000 | std=0.058615 | min=0.799017 | max=1.225772 | prototype_application_position=post_refine_spatial_mask | prototype_spatial_mask_strength=1.000000 | prototype_to_base_norm_ratio=0.997226
+patch-priority map [stage2] | mean=1.000000 | std=0.071873 | min=0.801949 | max=1.251953 | prototype_application_position=post_refine_spatial_mask | prototype_spatial_mask_strength=1.000000 | prototype_to_base_norm_ratio=1.014503
+patch-priority map [stage3] | mean=1.000000 | std=0.237906 | min=0.724294 | max=2.164939 | prototype_application_position=post_refine_spatial_mask | prototype_spatial_mask_strength=1.000000 | prototype_to_base_norm_ratio=1.564045
+patch-priority map [stage4] | mean=1.000000 | std=0.788735 | min=0.411553 | max=4.265646 | prototype_application_position=post_refine_spatial_mask | prototype_spatial_mask_strength=1.000000 | prototype_to_base_norm_ratio=2.228628
+DEBUG visual concept usage [stage1] top 10:
+  concept 271: 1506 patches (14.01%)
+  concept 114: 822 patches (7.65%)
+  concept 107: 769 patches (7.15%)
+  concept 349: 650 patches (6.05%)
+  concept 274: 642 patches (5.97%)
+  concept 229: 589 patches (5.48%)
+  concept 94: 563 patches (5.24%)
+  concept 120: 487 patches (4.53%)
+  concept 23: 460 patches (4.28%)
+  concept 488: 353 patches (3.28%)
+  normalized usage entropy: 0.9239
+DEBUG visual concept usage [stage2] top 10:
+  concept 33: 890 patches (33.11%)
+  concept 379: 158 patches (5.88%)
+  concept 204: 142 patches (5.28%)
+  concept 275: 105 patches (3.91%)
+  concept 467: 101 patches (3.76%)
+  concept 184: 81 patches (3.01%)
+  concept 559: 79 patches (2.94%)
+  concept 15: 77 patches (2.86%)
+  concept 248: 70 patches (2.60%)
+  concept 216: 66 patches (2.46%)
+  normalized usage entropy: 0.9214
+DEBUG visual concept usage [stage3] top 10:
+  concept 160: 374 patches (55.65%)
+  concept 454: 67 patches (9.97%)
+  concept 117: 27 patches (4.02%)
+  concept 105: 23 patches (3.42%)
+  concept 459: 22 patches (3.27%)
+  concept 152: 19 patches (2.83%)
+  concept 136: 18 patches (2.68%)
+  concept 310: 15 patches (2.23%)
+  concept 123: 10 patches (1.49%)
+  concept 229: 8 patches (1.19%)
+  normalized usage entropy: 0.9095
+DEBUG visual concept usage [stage4] top 10:
+  concept 272: 31 patches (18.45%)
+  concept 416: 15 patches (8.93%)
+  concept 204: 11 patches (6.55%)
+  concept 187: 7 patches (4.17%)
+  concept 530: 6 patches (3.57%)
+  concept 367: 4 patches (2.38%)
+  concept 144: 3 patches (1.79%)
+  concept 147: 3 patches (1.79%)
+  concept 165: 3 patches (1.79%)
+  concept 236: 3 patches (1.79%)
+  normalized usage entropy: 0.8516
+DEBUG visual anchor [stage4] | cls=4.1795 | proto=0.1847 | weighted=0.4364
+DEBUG pred min/max/mean/std: -7.7607879638671875 -3.52703857421875 -4.12034273147583 0.28595903515815735
+DEBUG target min/max/mean/std: 0.0 1.0 0.01182631216943264 0.07240688800811768
+DEBUG fixation pixels per sample: [122.0, 111.0]
+DEBUG fix_batch min/max/mean/std: 0.0 1.0 0.0005056423833593726 0.022480830550193787
+DEBUG losses: {'loss_total': 5.414991855621338, 'loss_fid': 12.235746383666992, 'loss_patch_fid': 4.1722283363342285, 'loss_dense_fid': 4.132174015045166, 'loss_dense_bce': -0.0, 'loss_dense_kl': 3.9313440322875977, 'loss_topk': -0.0, 'loss_delta': -0.0, 'loss_cc': 1.3286690711975098, 'loss_nss': 2.1580426692962646, 'loss_sim': 0.9412027597427368, 'loss_concept_dense': 0.0, 'loss_concept_kl': 0.0, 'loss_align': 0.0, 'loss_sparse': 0.0, 'loss_div': 0.0, 'loss_gate': 0.0, 'loss_visual_entropy': 0.7937734127044678, 'loss_visual_equiv': 0.0, 'loss_visual_usage': 0.09839299321174622, 'loss_temporal_attention_entropy': 0.0, 'loss_total_concept': 2.6144378185272217, 'loss_decoder_side_aux': 0.6521626114845276, 'loss_projection_isometry': 0.0, 'loss_priority_map': 2.577098846435547, 'loss_priority_map_weighted': 0.25770989060401917, 'priority_map_loss': 2.577098846435547, 'weighted_priority_map_loss': 0.25770989060401917, 'loss_priority_map_stage3': 2.9660377502441406, 'loss_priority_map_stage4': 2.188159704208374, 'loss_side_stage4': 1.1128065586090088, 'loss_side_stage3': 1.057254433631897, 'loss_side_stage2': 1.3740386962890625, 'loss_side_stage1': 1.4234551191329956}
+Traceback (most recent call last):
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 2634, in <module>
+    main()
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 2439, in main
+    train_loss, train_metrics, appearance_stats = train_one_epoch(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 1918, in train_one_epoch
+    _optimizer_step(optimizer, trainable_params, scaler, device)
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 379, in _optimizer_step
+    scaler.step(optimizer)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/amp/grad_scaler.py", line 478, in step
+    retval = self._maybe_opt_step(optimizer, optimizer_state, *args, **kwargs)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/amp/grad_scaler.py", line 372, in _maybe_opt_step
+    retval = optimizer.step(*args, **kwargs)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/lr_scheduler.py", line 166, in wrapper
+    return func.__get__(opt, opt.__class__)(*args, **kwargs)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/optimizer.py", line 535, in wrapper
+    out = func(*args, **kwargs)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/optimizer.py", line 80, in _use_grad
+    ret = func(*args, **kwargs)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/adam.py", line 248, in step
+    adam(
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/optimizer.py", line 148, in maybe_fallback
+    return func(*args, **kwargs)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/adam.py", line 970, in adam
+    func(
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/adam.py", line 682, in _multi_tensor_adam
+    torch._foreach_add_(
+KeyboardInterrupt

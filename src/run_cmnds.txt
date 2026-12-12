@@ -1,3 +1,4 @@
+
 # To form patch clusters at different FINCH levels:
 python form_patch_clusters.py \
   --gpu 0 \
@@ -50,3 +51,27 @@ nohup python cache_optical_flow.py \
   --expected-clusters 130 \
   --stride 1 \
   > out.log 2>&1 &
+
+# Training:
+nohup python train.py \
+  --phase initial \
+  --temporal-cache-dir /data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats/optical_flow_training_inputs_v1/d4c177f38f0aa32708621c32d4fe8ab478147628e560ea8d043faf74d3a7f627 > out.log 2>&1 &
+
+# Evaluation:
+python evaluation.py
+
+# Ablations:
+
+#Experiment 1: Saliency map performance at different stages (final, stage4, stage3):
+python evaluation.py --stage_map_eval final
+python evaluation.py --stage_map_eval stage4
+python evaluation.py --stage_map_eval stage3
+
+# Experiment 2: is the gate causal? All of these score the final map.
+python evaluation.py --gate_ablation uniform                    # no spatial gating at stage 4
+python evaluation.py --gate_ablation shuffle                    # same gate values, layout scrambled
+python evaluation.py --gate_ablation visual
+python evaluation.py --gate_ablation temporal
+python evaluation.py --gate_ablation position
+python evaluation.py --gate_ablation visual,temporal            # position prior only
+python evaluation.py --gate_ablation uniform --ablation_stages stage3,stage4

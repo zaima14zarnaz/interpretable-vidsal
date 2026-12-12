@@ -149,15 +149,16 @@ TEMPORAL_CONCEPTS_ON = True
 TEMPORAL_CACHE_DIR = (
     "/data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats"
 )
-TEMPORAL_CLUSTER_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_cluster"
-TEMPORAL_TOP_K = None  # None inherits MODEL_TOP_K.
-TEMPORAL_EXPECTED_CLUSTERS = 1042
+TEMPORAL_CLUSTER_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters"
+TEMPORAL_TOP_K = 3  # None inherits MODEL_TOP_K.
+TEMPORAL_EXPECTED_CLUSTERS = 1034
 TEMPORAL_LOSS_WEIGHTS = {
     "temporal": 0.1,
     "temporal_div": 1.0,
     "temporal_optical_flow": 1.0,
 }
 MODEL_TOP_K = 3  # Shared by train/eval; recorded in new checkpoints.
+MASK_ONLY_DECODER = True
 
 # Last-slice residual priority masking at stages3/4:
 # guided_last = base_last * ((1 - strength) + strength * priority_mask)
@@ -299,6 +300,7 @@ def get_model_kwargs(
         "concept_hidden_dim": 256,
         "saliency_hidden_dim": 256,
         "top_k": MODEL_TOP_K,
+        "mask_only_decoder": MASK_ONLY_DECODER,
         "output_activation": "none",
         "return_details": True,
         "visual_concept_residual_weight": 1.0,
@@ -821,7 +823,13 @@ def _resolve_temporal_cache_dir(
                 contract.get("num_prototypes") != bank.get("num_prototypes"),
                 contract.get("descriptor") != bank.get("descriptor"),
                 contract.get("normalization") != bank.get("normalization"),
-                contract.get("flow_config") != bank.get("flow_provenance"),
+                # cache_optical_flow --gpu may overlay Farneback→CUDA Farneback while
+                # keeping the frozen bank; that sets flow_backend_changed and a different
+                # contract.flow_config. Still require identity on references/descriptor.
+                (
+                    contract.get("flow_config") != bank.get("flow_provenance")
+                    and not manifest.get("flow_backend_changed")
+                ),
             )
         ):
             continue

@@ -1,0 +1,78 @@
+{
+  "setup": {
+    "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261208_115849/epoch_015.pth",
+    "train_dir": "/data/quantization/zaima/videosal_datasets/dhf1k/train",
+    "train_stride": 32,
+    "keys": {
+      "temporal": "concept_stage4.temporal_out.active_temporal_prototype_indices",
+      "visual": "concept_stage4.active_visual_prototype_indices",
+      "gt": "batch.2"
+    },
+    "slots": {
+      "temporal": 0,
+      "visual": 0
+    }
+  },
+  "prior_count": 20.0,
+  "limit": 5,
+  "tables": {
+    "temporal": {
+      "ids_seen": 437,
+      "patches": 840,
+      "lowest_average": 0.5551749150803749,
+      "highest_average": 3.503469409942627,
+      "patch_weighted_std": 0.33941497340429844
+    },
+    "visual": {
+      "ids_seen": 235,
+      "patches": 840,
+      "lowest_average": 0.45401616198295314,
+      "highest_average": 3.2356861287897285,
+      "patch_weighted_std": 0.4052508058580393
+    },
+    "position": {
+      "ids_seen": 84,
+      "patches": 840,
+      "lowest_average": 0.6666666666666666,
+      "highest_average": 6.368780263264974,
+      "patch_weighted_std": 0.9673398423411131
+    }
+  },
+  "results": [
+    {
+      "map": "temporal_lookup",
+      "CC": 0.24029916375875474,
+      "SIM": 0.16236707270145417,
+      "NSS": 1.6534072875976562,
+      "patches_with_unseen_cluster": 0.05357
+    },
+    {
+      "map": "visual_lookup",
+      "CC": 0.31992789804935456,
+      "SIM": 0.09501047879457473,
+      "NSS": 2.2229517102241516,
+      "patches_with_unseen_cluster": 0.22619
+    },
+    {
+      "map": "position_lookup",
+      "CC": 0.4636024355888367,
+      "SIM": 0.2893658697605133,
+      "NSS": 3.2188861846923826,
+      "patches_with_unseen_cluster": 0.0
+    },
+    {
+      "map": "M_pos",
+      "CC": 0.5037016153335572,
+      "SIM": 0.2377787470817566,
+      "NSS": 3.3651352882385255,
+      "patches_with_unseen_cluster": 0.0
+    },
+    {
+      "map": "oracle",
+      "CC": 0.8487109065055847,
+      "SIM": 0.5997334361076355,
+      "NSS": 6.0644251823425295,
+      "patches_with_unseen_cluster": 0.0
+    }
+  ]
+}

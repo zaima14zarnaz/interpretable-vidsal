@@ -509,6 +509,7 @@ class ExplainableVidSalModel(nn.Module):
         temporal_top_k: Optional[int] = None,
         temporal_expected_clusters: int = 131,
         temporal_loss_weights: Optional[Dict[str, float]] = None,
+        stage3_refine_max_factor: float = 1.0,
         **legacy_temporal_options: Any,
     ):
         super().__init__()

@@ -1,18 +1,33 @@
 {
-  "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k.pth",
+  "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261207_143905/epoch_091.pth",
   "val_dir": "/data/quantization/zaima/videosal_datasets/dhf1k/val",
-  "num_samples": 1834,
-  "num_windows": 1834,
+  "num_samples": 57173,
+  "num_windows": 57173,
   "window_len": 32,
   "batch_size": 2,
   "backbone_device": "cuda:0",
   "head_device": "cuda:0",
-  "mean_loss": 0.5770905141392672,
-  "metrics": {
-    "CC": 0.5438093350552258,
-    "SIM": 0.4235853489768674,
-    "NSS": 3.1748273289125644
+  "temporal_concepts_on": true,
+  "decoder_config": {
+    "strict_gated_decoder": true,
+    "mask_only_decoder": true,
+    "prototype_spatial_mask_strength": 1.0,
+    "fine_unary_mask_strength": 1.0,
+    "stage2_backbone_fusion_enabled": true
   },
-  "checkpoint_epoch": 97,
-  "evaluated_at": "2026-10-12T15:09:02"
+  "stage_map_eval": "final",
+  "gate_ablation": [
+    "none"
+  ],
+  "ablation_stages": [],
+  "gate_ablation_check": null,
+  "stage_map_postprocess": null,
+  "mean_loss": 1.3133396278018685,
+  "metrics": {
+    "CC": 0.5236318874910872,
+    "SIM": 0.4149323613906239,
+    "NSS": 3.0204624855637765
+  },
+  "checkpoint_epoch": 91,
+  "evaluated_at": "2026-12-08T00:25:50"
 }

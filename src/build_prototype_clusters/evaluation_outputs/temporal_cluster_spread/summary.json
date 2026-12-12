@@ -1,0 +1,28 @@
+{
+  "bank": "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters",
+  "clusters": 10,
+  "frames": 10529,
+  "patches": 884436,
+  "videos": 600,
+  "empty_maps_skipped": 0,
+  "stride": 32,
+  "max_frames": null,
+  "overall_sd": 3.8259908226892225,
+  "within_cluster_sd": 3.801354916164922,
+  "between_cluster_sd": 0.4334819219424679,
+  "between_over_within": 0.11403353054436584,
+  "variance_explained": 0.012836721899891252,
+  "variance_explained_shuffled_labels": 7.844236901910098e-06,
+  "variance_explained_by_location": 0.16628689883483105,
+  "held_out_variance_explained": 0.012787601525704795,
+  "held_out_variance_explained_by_location": 0.1649756964944975,
+  "held_out_variance_explained_moving_only": 0.004628781264551574,
+  "patch_share_by_role": {
+    "invalid": 0.03196839567814969,
+    "static": 0.1922287197716963,
+    "moving": 0.775802884550154
+  },
+  "clusters_ranked": 10,
+  "min_patches": 30,
+  "share_of_clusters_more_than_one_within_sd_from_average": 0.0
+}

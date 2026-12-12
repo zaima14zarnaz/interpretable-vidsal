@@ -20,6 +20,12 @@ Temporal (select_temporal)
   EMD of direction + static mass, plus normalized speed); the LOWEST mean
   distance wins. Members are ranked by distance with the same video rule.
 
+Stages
+  The visual graph may be built for stage4 (default) or stage3
+  (generate_prot_graph.py --stage); PrototypeGroupRetriever(stage=...) must match
+  it, and anchors and matches carry that stage label. The temporal graph is the
+  shared stage-4 temporal bank under its own label (TEMPORAL_STAGE).
+
 The motion store passed to select_temporal needs only .descriptor(node) and
 .distances(anchor_descriptor, descriptors) (explanation_report.TemporalMotionStore).
 """
@@ -54,6 +60,7 @@ DIRECTION_LABELS = ("Rightward", "Down-right", "Downward", "Down-left",
                     "Leftward", "Up-left", "Upward", "Up-right")
 COMPASS_LABELS = ("E", "SE", "S", "SW", "W", "NW", "N", "NE")
 MOTION_ROLES = ("invalid", "static", "moving")
+VISUAL_STAGES = ("stage4", "stage3")   # decoder stages a visual prototype graph can be built for
 
 
 # ---------------------------------------------------------------------------
@@ -111,8 +118,9 @@ class PrototypeGroupRetriever:
 
     No visual-similarity graph, materialized patch edges or global patch search.
     Native activations, indexed group memberships and descriptors are reused.
-    stage='stage4' reads the visual graph; stage='temporal' (or the generator's
-    TEMPORAL_STAGE) reads the temporal graph, which has the same schema.
+    stage='stage4' (or 'stage3') reads the visual graph built for that stage;
+    stage='temporal' (or the generator's TEMPORAL_STAGE) reads the temporal graph,
+    which has the same schema.
     """
     def __init__(self, helper, directory, stage="stage4"):
         self.helper = helper
@@ -133,8 +141,7 @@ class PrototypeGroupRetriever:
         self.manifest_sha256 = helper.sha256_file(self.directory / "manifest.json")
         self.con = helper.connect_db(self.directory / "graph.sqlite", readonly=True)
         try:
-            self.prototype_count = (helper.require_dense_cache(self.con) if self.stage == "stage4"
-                                    else helper.require_dense_cache(self.con, self.stage))
+            self.prototype_count = helper.require_dense_cache(self.con, self.stage)
             setting = self.con.execute("SELECT value FROM similarity_metadata WHERE key='settings'").fetchone()
             if not setting:
                 raise ValueError("Prototype graph is missing its visual descriptor settings.")
@@ -266,7 +273,7 @@ class PrototypeGroupRetriever:
             active = sorted(set(map(int, info['active'][0,row,col][info['mask'][0,row,col]])))
             node = {key:frame.get(key) for key in ('dataset','video','dataset_index','window_start',
                     'target_index','target_name','source_path','input_h','input_w','thumb_path')}
-            node.update(id=nid, frame_id=frame_id, stage='stage4', row=row, col=col, grid_h=h, grid_w=w,
+            node.update(id=nid, frame_id=frame_id, stage=self.stage, row=row, col=col, grid_h=h, grid_w=w,
                         pred_score=float(scores[row,col]), pred_percentile=float(percentiles[row,col]),
                         gt_score=None, gt_percentile=None, topk_ids=top,
                         topk_logits=list(map(float, info['logits'][0,row,col])), active_ids=active,
@@ -277,6 +284,15 @@ class PrototypeGroupRetriever:
             nodes.append(node)
         self._activation_frames[frame_id] = ({nid:i for i,nid in enumerate(ids)}, weights)
         return nodes
+
+    def _require_visual_anchor(self, anchor):
+        """Visual retrieval needs a visual graph and an anchor from that graph's stage."""
+        if self.stage not in VISUAL_STAGES:
+            raise ValueError(f"Visual prototype-group retrieval needs a visual graph ({', '.join(VISUAL_STAGES)}); "
+                             f"this reader is for {self.stage!r}.")
+        if anchor.get("stage") != self.stage:
+            raise ValueError(f"Anchor is a {anchor.get('stage')!r} patch but the visual graph is {self.stage!r}; "
+                             "use a graph built for the anchor's stage.")
 
     def members(self, prototype_id):
         prototype_id = int(prototype_id)
@@ -309,8 +325,7 @@ class PrototypeGroupRetriever:
         as for every other graph member. It is removed only from output matches
         because the anchor is already image 1 of the unchanged LLM prompt.
         """
-        if anchor.get("stage") != "stage4" or self.stage != "stage4":
-            raise ValueError("Visual prototype-group retrieval is defined for stage4 anchors on the visual graph.")
+        self._require_visual_anchor(anchor)
         if isinstance(query_patch_count, bool) or not isinstance(query_patch_count, int) or query_patch_count < 0:
             raise ValueError("query_patch_count must be an integer >= 0 (0 keeps all graph matches).")
         thresholds = resolve_match_thresholds(min_stage4_cosine, stage4_cosine_relaxation,
@@ -406,8 +421,7 @@ class PrototypeGroupRetriever:
 
     def _scored_groups(self, anchor):
         """Top-3 candidates by activation and every member's visual metrics to the anchor."""
-        if anchor.get("stage") != "stage4" or self.stage != "stage4":
-            raise ValueError("Visual prototype-group retrieval is defined for stage4 anchors on the visual graph.")
+        self._require_visual_anchor(anchor)
         weights = self.frame_activations(anchor["frame_id"], [anchor["id"]])[0]
         ordered = np.lexsort((np.arange(self.prototype_count), -weights))
         candidates = [int(p) for p in ordered[weights[ordered] > 0][:min(ANCHOR_PROTOTYPE_COUNT, self.prototype_count)]]
@@ -493,9 +507,10 @@ def validate_retrieved_matches(anchor, matches, report):
     ids = [int(node["id"]) for node in matches]
     if len(ids) != len(set(ids)) or int(anchor["id"]) in ids:
         raise ValueError("Prototype-group matches must be unique patches distinct from the anchor.")
+    stage = report.get("protocol", {}).get("stage") or "stage4"
     for node in matches:
-        if node.get("stage") != "stage4":
-            raise ValueError("Prototype-group matches must be stage4 patches.")
+        if node.get("stage") != stage:
+            raise ValueError(f"Prototype-group matches must be {stage} patches (the report's stage).")
         thresholds = report.get("protocol", {}).get("thresholds")
         if thresholds and thresholds.get("policy") == "all_three_metrics_v1":
             failed = failed_visual_thresholds(node, thresholds)

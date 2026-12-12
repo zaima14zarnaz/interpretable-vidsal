@@ -9,14 +9,15 @@ python generate_vis_sim_graph.py
 # and other patches activating the same prototypes in other samples.
 # Run from report_builder/. generate_prot_graph.py is resolved from ../prot_graphs/.
 python explanation_report.py \
-  --device cuda:0 \
-  --llm-device cuda:0 \
+  --device cuda:1 \
+  --llm-device cuda:1 \
   --lowlevel-pool-size 300 \
   --attn-implementation sdpa \
+  --stage stage4 \
   --dataset-dir /data/quantization/zaima/videosal_datasets/dhf1k/train \
   --video-id 020 \
   --frame-name 0032.png \
-  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261129_154720/epoch_200.pth \
+  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261208_115849/epoch_020.pth \
   --query-patch-count 5 \
   --api-image-max-side 256 \
   --api-jpeg-quality 90 \
@@ -24,7 +25,7 @@ python explanation_report.py \
   --prototype-graph-dir /data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/visual_prototypes \
   --temporal-graph-dir /data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/temporal_prototypes \
   --temporal-cluster-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/form_temporal_clusters.py \
-  --temporal-viewer-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/view_temporal_clusters.py 
+  --temporal-viewer-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/view_temporal_clusters.py \
 
 # View report
-python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/report_builder/pattern_report_outputs/020_0032.png
+python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/report_builder/pattern_report_outputs/020_0032.png_stage3
