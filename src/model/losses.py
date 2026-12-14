@@ -2111,6 +2111,7 @@ def compute_total_loss(
     priority_map_loss_weight: float = 0.05,
     priority_loss_weight: Optional[float] = None,
     lambda_projection_isometry: float = 0.0,
+    lambda_stage3_dependency: float = 0.0,
     undilute_stage4_terms: Tuple[str, ...] = ("appearance", "anchor"),
 ) -> Dict[str, Union[torch.Tensor, None]]:
     """
@@ -2272,6 +2273,11 @@ def compute_total_loss(
         + loss_priority_map_weighted
         + lambda_projection_isometry * loss_projection_isometry
     )
+    # Fine-tune only: present only when the model has the stage-3 dependency
+    # loss switched on, so the initial phase's total and outputs are unchanged.
+    stage3_dependency = model_out.get("stage3_dependency_loss")
+    if torch.is_tensor(stage3_dependency):
+        loss_total = loss_total + lambda_stage3_dependency * stage3_dependency
 
     result = {
         "loss_total": loss_total,
@@ -2323,4 +2329,6 @@ def compute_total_loss(
     for key, value in side_loss_out.items():
         if key != "loss_decoder_side_aux":
             result[key] = value
+    if torch.is_tensor(stage3_dependency):
+        result["loss_stage3_dependency"] = stage3_dependency
     return result

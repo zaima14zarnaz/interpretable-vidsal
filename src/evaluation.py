@@ -81,7 +81,7 @@ CHECKPOINT_PATH = (
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/empty_prot_ckpt.pth"
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/random_prot_ckpt.pth"
     # "/data/quantization/zaima/videosal_datasets/dhf1k/proto_replaced/projection/projected_best_dhf1k.pth"
-    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_non_interpretable.pth"
+    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_interpretable.pth"
     # "/data/quantization/zaima/videosal_datasets/dhf1k/proto_replaced/projection/projected_best_dhf1k.pth"
 )
 VAL_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/val"  # "/data/quantization/zaima/videosal_datasets/ucfsports/testing"
@@ -90,7 +90,7 @@ BATCH_SIZE = train_cfg._dataloader_batch_size()
 NUM_WORKERS = train_cfg.NUM_WORKERS
 SEED = train_cfg.SEED
 OUTPUT_DIR = "evaluation_outputs"
-EVALUATION_GPU_ID = 0  # Keep the original evaluation GPU selection explicit.
+EVALUATION_GPU_ID = 1  # Keep the original evaluation GPU selection explicit.
 SAVE_VAL_MAPS = False
 MAP_SAVE_INTERVAL = train_cfg.MAP_SAVE_INTERVAL if SAVE_VAL_MAPS else 10**9
 

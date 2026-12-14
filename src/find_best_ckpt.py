@@ -44,12 +44,12 @@ CHECKPOINT_PATH = (
     "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20260907_031811/epoch_135.pth"
 )
 VAL_METRICS_CSV = (
-    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/val_metrics.csv"
+    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/val_metrics_hw2.csv"
 )
 CHECKPOINT_DIR = (
     "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20260907_182210"
 )
-CC_THRESHOLD = 0.54
+CC_THRESHOLD = 0.52
 SIM_THRESHOLD = 0.41
 SKIP_EPOCHS = {63, 80, 106}
 VAL_DATASET_DIR = train_cfg.VAL_DATASET_DIR

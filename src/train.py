@@ -81,7 +81,7 @@ INITIAL_EPOCHS = 200
 FINETUNE_EPOCHS = 200
 RESUME_EPOCHS = 100
 BATCH_SIZE = 4  # effective optimizer batch size
-FREEZE_BACKBONE = False
+FREEZE_BACKBONE = True
 # When fine-tuning the backbone, use a smaller per-forward micro-batch and accumulate
 # gradients so the optimizer still sees BATCH_SIZE samples per step.
 MICRO_BATCH_SIZE = 2
@@ -118,7 +118,7 @@ VISUAL_ANCHOR_PROTO_WEIGHT = 0.1
 VISUAL_ANCHOR_POOL_PER_CLUSTER = 32
 VISUAL_ANCHOR_BATCH_SIZE = 512
 LR = 5e-5
-FINETUNE_LR = 5e-5
+FINETUNE_LR = 5e-6
 WEIGHT_DECAY = 1e-4
 NUM_WORKERS = 4
 SEED = 42
@@ -174,6 +174,13 @@ STAGE2_BACKBONE_FUSION_ENABLED = True
 # Last-frame patch-priority map KL at Stage 3 and Stage 4.
 PRIORITY_MAP_LOSS_WEIGHT = 0.1
 PRIORITY_LOSS_WEIGHT = PRIORITY_MAP_LOSS_WEIGHT
+
+# Fine-tune phase only: penalise stage-3 gate cells that move more than
+# STAGE3_DEPENDENCY_MAX_FACTOR away (either way) from the stage-4 cell covering
+# them. Never used in the initial phase; a resumed run keeps whatever its
+# checkpoint recorded.
+STAGE3_DEPENDENCY_WEIGHT = 1.0
+STAGE3_DEPENDENCY_MAX_FACTOR = 2.0
 
 # Epochs 1..N: zero dense/CC/SIM/NSS/KL, side-stage, and priority-map loss weights.
 # From epoch N+1 onward, restore the values configured in LOSS_LAMBDA below.
@@ -2595,6 +2602,26 @@ def main() -> None:
         with torch.no_grad():
             _init_saliency_head_prior_bias(model)
 
+    # Stage-3 dependency loss: on for finetune, restored from the checkpoint for
+    # resume, and never touched for initial (model and losses stay as before).
+    stage3_dependency = None
+    if is_finetune:
+        stage3_dependency = {
+            "weight": STAGE3_DEPENDENCY_WEIGHT,
+            "max_factor": STAGE3_DEPENDENCY_MAX_FACTOR,
+        }
+    elif is_resume and checkpoint is not None:
+        stage3_dependency = checkpoint.get("stage3_dependency")
+    if stage3_dependency is not None:
+        model.enable_stage3_dependency_loss(stage3_dependency["max_factor"])
+        LOSS_LAMBDA["lambda_stage3_dependency"] = float(stage3_dependency["weight"])
+        print(
+            "Stage-3 dependency loss ON | "
+            f"weight={stage3_dependency['weight']} | "
+            f"max_factor={stage3_dependency['max_factor']}",
+            flush=True,
+        )
+
     if not FREEZE_BACKBONE:
         print(
             "Backbone fine-tuning enabled | "
@@ -2793,6 +2820,8 @@ def main() -> None:
                 model
             ),
         }
+        if stage3_dependency is not None:
+            checkpoint["stage3_dependency"] = dict(stage3_dependency)
         epoch_ckpt_path = os.path.join(run_ckpt_dir, f"epoch_{epoch:03d}.pth")
         torch.save(checkpoint, epoch_ckpt_path)
         torch.save(checkpoint, last_ckpt_path)

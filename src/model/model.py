@@ -51,6 +51,13 @@ whose shape still matches is copied, the new gate layers start fresh, and the
 concept modules are frozen by default (unfreeze_concept_modules() for the
 fine-tuning phase). summarize_source_weights() gives per-source means to log.
 
+enable_stage3_dependency_loss(max_factor) (fine-tune only; off by default) makes
+the model return stage3_dependency_loss while training: a penalty on stage-3 gate
+cells that move more than max_factor away from the stage-4 gate cell covering
+them, measured on a log scale against the detached stage-4 gate. It adds no
+parameters, so it changes nothing unless switched on; train.py switches it on
+for --phase finetune and weights it with lambda_stage3_dependency.
+
 detach_decoder_concept_inputs=True gives the decoder detached copies of the concept
 modules' outputs (activations, prototypes, concept representation, temporal
 evidence). Saliency gradients then cannot reshape the prototype assignments; only
@@ -640,6 +647,8 @@ class ExplainableVidSalModel(nn.Module):
         self.source_weighted_gate = bool(source_weighted_gate)
         self._concepts_frozen = False
         self._partial_state_load = False
+        # Off unless enable_stage3_dependency_loss() is called (fine-tune phase).
+        self.stage3_dependency_max_factor: Optional[float] = None
         if freeze_backbone:
             self.freeze_backbone()
         self._backbone_device: Optional[torch.device] = None
@@ -698,6 +707,44 @@ class ExplainableVidSalModel(nn.Module):
             if getattr(module, "stage_name", None) == "stage4":
                 results[name] = module.initialize_visual_prototypes_from_bank(**kwargs)
         return results
+
+    def enable_stage3_dependency_loss(self, max_factor: float = 2.0) -> None:
+        """Return stage3_dependency_loss while training (used for the fine-tune phase).
+
+        A stage-3 gate cell may differ from the stage-4 cell that covers it by up
+        to max_factor (either way) at no cost; beyond that it is penalised."""
+        if not math.isfinite(float(max_factor)) or max_factor < 1.0:
+            raise ValueError(f"max_factor must be finite and >= 1, got {max_factor}")
+        if "stage3" not in self.backbone_stages or "stage4" not in self.backbone_stages:
+            raise ValueError("The stage-3 dependency loss needs stage3 and stage4.")
+        self.stage3_dependency_max_factor = float(max_factor)
+
+    def disable_stage3_dependency_loss(self) -> None:
+        self.stage3_dependency_max_factor = None
+
+    @staticmethod
+    def stage3_dependency_loss(
+        stage3_gate: torch.Tensor,
+        stage4_gate: torch.Tensor,
+        max_factor: float,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """Mean squared excess of |log G3 - log G4| beyond log(max_factor).
+
+        Both gates are [B, T, H, W] with mean 1 per frame; the last slice is used.
+        Each stage-4 cell is copied onto the stage-3 cells it covers. The stage-4
+        gate is detached, so only stage 3 is pulled towards stage 4, never the
+        reverse."""
+        g3 = stage3_gate[:, -1].float()
+        g4 = stage4_gate[:, -1].detach().float()
+        h3, w3 = g3.shape[-2:]
+        h4, w4 = g4.shape[-2:]
+        rows = torch.arange(h3, device=g4.device) * h4 // h3
+        cols = torch.arange(w3, device=g4.device) * w4 // w3
+        g4_up = g4.index_select(-2, rows).index_select(-1, cols)
+        log_ratio = torch.log(g3 + eps) - torch.log(g4_up + eps)
+        excess = F.relu(log_ratio.abs() - math.log(max_factor))
+        return excess.square().mean()
 
     def prototype_projection_isometry_loss(self) -> torch.Tensor:
         """Keep the decoder's prototype projections faithful to the bank geometry.
@@ -1169,6 +1216,14 @@ class ExplainableVidSalModel(nn.Module):
                 extra["projection_isometry_loss"] = (
                     self.prototype_projection_isometry_loss()
                 )
+            if self.stage3_dependency_max_factor is not None and self.training:
+                gates = pred_out["stage_patch_priority_gates"]
+                if "stage3" in gates and "stage4" in gates:
+                    extra["stage3_dependency_loss"] = self.stage3_dependency_loss(
+                        gates["stage3"],
+                        gates["stage4"],
+                        self.stage3_dependency_max_factor,
+                    )
             return {
                 **extra,
                 "saliency_map": pred_out["saliency_map"],

@@ -6,6 +6,9 @@ Example:
       --dataset-root /path/to/dhf1k --cache-root /path/to/cache \
       --splits train val --augmentations original hflip --stride 1
 
+Set dataset_name below. For ucfsports, --splits train test read training/ and
+testing/ under the dataset root; the stored split labels stay train/test.
+
 --gpu N selects CUDA Farneback for a Farneback bank, or CUDA for a RAFT bank.
 CUDA Farneback requires CUDA-enabled OpenCV; there is no CPU fallback.
 Without --gpu, --farneback-backend cuda --cuda-device N is also supported.
@@ -55,6 +58,56 @@ import uuid
 
 import cv2
 import numpy as np
+
+dataset_name = "ucfsports"  # "dhf1k"
+
+DEFAULT_DATASET_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
+# Split LABEL -> on-disk split folder, per dataset:
+#   dhf1k:     <root>/{train,val,test}/<video>/images
+#   ucfsports: <root>/{training,testing}/<video>/{images,fixation,maps}
+# Labels stay "train"/"val"/"test" everywhere they are stored (window index,
+# frozen-bank lookups, form_temporal_clusters.py --from-window-cache); only
+# folder paths change.
+SPLIT_DIRS = {
+    "dhf1k": {"train": "train", "val": "val", "test": "test"},
+    "ucfsports": {"train": "training", "test": "testing"},
+}
+if dataset_name not in SPLIT_DIRS:
+    raise SystemExit(
+        f"Unknown dataset_name {dataset_name!r}; expected one of {sorted(SPLIT_DIRS)}"
+    )
+DEFAULT_SPLITS = list(SPLIT_DIRS[dataset_name])
+# Accept folder names on the command line but store canonical labels.
+SPLIT_LABEL_ALIASES = {"training": "train", "testing": "test", "validation": "val"}
+FRAMES_SUBDIR = "images"
+REQUIRED_SUBDIRS = {
+    "dhf1k": (FRAMES_SUBDIR,),
+    "ucfsports": (FRAMES_SUBDIR, "fixation", "maps"),
+}[dataset_name]
+
+
+def split_folder(split):
+    """On-disk folder for a split label (ucfsports: train -> training)."""
+    return SPLIT_DIRS[dataset_name].get(split, split)
+
+
+def check_video_layout(split_dir):
+    """Fail early if any video folder lacks the expected subfolders."""
+    videos = sorted(p for p in Path(split_dir).iterdir() if p.is_dir())
+    if not videos:
+        raise FileNotFoundError(f"No video folders found in {split_dir}")
+    bad = [
+        f"{v.name} (missing {', '.join(s for s in REQUIRED_SUBDIRS if not (v / s).is_dir())})"
+        for v in videos
+        if not all((v / s).is_dir() for s in REQUIRED_SUBDIRS)
+    ]
+    if bad:
+        shown = "; ".join(bad[:5]) + (f"; ... {len(bad) - 5} more" if len(bad) > 5 else "")
+        raise FileNotFoundError(
+            f"{len(bad)}/{len(videos)} videos in {split_dir} do not match the "
+            f"<video>/{{{','.join(REQUIRED_SUBDIRS)}}} layout: {shown}"
+        )
+
 
 SCHEMA = "optical_flow_training_inputs_v1"
 PAIR_SCHEMA = "target_aligned_flow_training_pair_v1"
@@ -1156,7 +1209,8 @@ def parse_mappings(items, convert=str):
 
 def source_windows(options, bank, core):
     roots = {
-        s: (options.dataset_root / s).expanduser().resolve() for s in options.splits
+        s: (options.dataset_root / split_folder(s)).expanduser().resolve()
+        for s in options.splits
     }
     custom = parse_mappings(
         options.split_root, lambda p: Path(p).expanduser().resolve()
@@ -1183,6 +1237,7 @@ def source_windows(options, bank, core):
             raise FileNotFoundError(
                 f"Split {split} missing: {root}. Use --split-root {split}=/actual/path."
             )
+        check_video_layout(root)
     explicit = None
     if options.window_index:
         explicit = []
@@ -1230,7 +1285,7 @@ def source_windows(options, bank, core):
                 raise ValueError("Invalid video directory name.")
             key = (split, video)
             if key not in files:
-                folder = roots[split] / video / "images"
+                folder = roots[split] / video / FRAMES_SUBDIR
                 if not folder.is_dir():
                     raise FileNotFoundError(f"Video images missing: {folder}")
                 files[key] = sorted(
@@ -1244,11 +1299,12 @@ def source_windows(options, bank, core):
             add(split, video, start, files[key])
     else:
         for split, root in roots.items():
+            too_short = []
             for video in sorted(
                 (p for p in root.iterdir() if p.is_dir()),
                 key=lambda p: core.natural_key(p.name),
             ):
-                folder = video / "images"
+                folder = video / FRAMES_SUBDIR
                 if not folder.is_dir():
                     continue
                 paths = sorted(
@@ -1260,6 +1316,7 @@ def source_windows(options, bank, core):
                     key=lambda p: core.natural_key(p.name),
                 )
                 if len(paths) < bank.window_len:
+                    too_short.append(f"{video.name}({len(paths)})")
                     continue
                 files[(split, video.name)] = paths
                 for start in range(0, len(paths) - bank.window_len + 1, strides[split]):
@@ -1269,6 +1326,16 @@ def source_windows(options, bank, core):
                     and counts[split] >= options.max_windows
                 ):
                     break
+            if too_short:
+                # UCF Sports has many short clips; make the exclusion visible.
+                print(
+                    f"NOTE: {len(too_short)} {split} video(s) in {root} have fewer than "
+                    f"window_len {bank.window_len} frames and were skipped: "
+                    + ", ".join(too_short[:10])
+                    + (" ..." if len(too_short) > 10 else ""),
+                    file=sys.stderr,
+                    flush=True,
+                )
     if any(n == 0 for n in counts.values()):
         raise ValueError(
             f"No eligible windows for at least one requested split: {counts}"
@@ -1875,9 +1942,19 @@ def parser():
     p.add_argument(
         "--dataset-root",
         type=Path,
-        default=Path("/data/quantization/zaima/videosal_datasets/dhf1k"),
+        default=DEFAULT_DATASET_ROOT,
+        help=(
+            f"{dataset_name} root; split labels map to folders "
+            + ", ".join(f"{k}->{v}/" for k, v in SPLIT_DIRS[dataset_name].items())
+        ),
     )
-    p.add_argument("--splits", nargs="+", default=["train", "val", "test"])
+    p.add_argument(
+        "--splits",
+        nargs="+",
+        default=DEFAULT_SPLITS,
+        help=f"Split labels (default {DEFAULT_SPLITS}). Folder names such as "
+        "'training' are accepted and stored as 'train'.",
+    )
     p.add_argument("--split-root", action="append", default=[], metavar="SPLIT=PATH")
     p.add_argument(
         "--window-len",
@@ -1966,7 +2043,18 @@ def parse_args(argv=None):
         if args.gpu < 0:
             p.error("--gpu must be nonnegative.")
         args.cuda_device = args.gpu
-    args.splits = list(dict.fromkeys(args.splits))
+    # Store canonical labels ("train"), never folder names ("training"), so
+    # frozen-bank label reuse and --from-window-cache (split='train') work.
+    args.splits = list(
+        dict.fromkeys(SPLIT_LABEL_ALIASES.get(s, s) for s in args.splits)
+    )
+    custom_roots = {item.partition("=")[0] for item in args.split_root}
+    for split in args.splits:
+        if split not in SPLIT_DIRS[dataset_name] and split not in custom_roots:
+            p.error(
+                f"Split {split!r} is not defined for {dataset_name} "
+                f"(known: {list(SPLIT_DIRS[dataset_name])}); pass --split-root {split}=PATH."
+            )
     args.augmentations = list(dict.fromkeys(args.augmentations))
     for split in args.splits:
         if split in (".", "..") or "/" in split or "\\" in split:

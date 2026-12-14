@@ -53,8 +53,15 @@ nohup python cache_optical_flow.py \
   > out.log 2>&1 &
 
 # Training:
+
+# 1) Initial phase
 nohup python train.py \
   --phase initial \
+  --temporal-cache-dir /data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats/optical_flow_training_inputs_v1/d4c177f38f0aa32708621c32d4fe8ab478147628e560ea8d043faf74d3a7f627 > out.log 2>&1 &
+# 2) Finetune phase
+nohup python train.py \
+  --phase finetune \
+  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261211_213819/epoch_110.pth \
   --temporal-cache-dir /data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats/optical_flow_training_inputs_v1/d4c177f38f0aa32708621c32d4fe8ab478147628e560ea8d043faf74d3a7f627 > out.log 2>&1 &
 
 # Evaluation:

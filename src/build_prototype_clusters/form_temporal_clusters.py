@@ -21,7 +21,9 @@ loader, saliency maps, or training model is imported or executed. Only selected
 RGB frame pairs are decoded. Torch/torchvision are imported ONLY for RAFT.
 RAFT internally computes its own optical-flow features, as required by RAFT.
 
-Input: dataset_root/train/<video>/images/*.{jpg,jpeg,png,bmp,tif,tiff,webp}.
+Input: dataset_root/<train split>/<video>/images/*.{jpg,jpeg,png,bmp,tif,tiff,webp},
+where <train split> is train/ for dhf1k and training/ for ucfsports (set
+dataset_name below). The split LABEL recorded in SQL stays "train".
 Frames are naturally sorted. Windows contain contiguous frames, start every
 --stride frames, and use their last frame as target. Incomplete windows are
 excluded. Changing this convention changes which windows enter the bank.
@@ -89,13 +91,55 @@ except ImportError:
 
 FORMAT_VERSION = "fixed_stage4_temporal_clusters_v2_flow_only"
 FLOW_CACHE_SCHEMA = "bidirectional_selected_rgb_flow_npz_v2"
-DEFAULT_ROOT = Path("/data/quantization/zaima/videosal_datasets/dhf1k")
+dataset_name = "ucfsports"  # "dhf1k"
+
+DEFAULT_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
+# On-disk training split folder per dataset:
+#   dhf1k:     <root>/train/<video>/images
+#   ucfsports: <root>/training/<video>/{images,fixation,maps}
+# The SQL/window-cache split LABEL stays "train" for every dataset (it is what
+# cache_optical_flow.py indexes and what viewers query); only paths change.
+TRAIN_SPLIT_DIRS = {"dhf1k": "train", "ucfsports": "training"}
+if dataset_name not in TRAIN_SPLIT_DIRS:
+    raise SystemExit(
+        f"Unknown dataset_name {dataset_name!r}; expected one of {sorted(TRAIN_SPLIT_DIRS)}"
+    )
+TRAIN_SPLIT_DIR = TRAIN_SPLIT_DIRS[dataset_name]
+FRAMES_SUBDIR = "images"
+# Per-video subfolders that must exist (only images are read by this script).
+REQUIRED_SUBDIRS = {
+    "dhf1k": (FRAMES_SUBDIR,),
+    "ucfsports": (FRAMES_SUBDIR, "fixation", "maps"),
+}[dataset_name]
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 ROLES = ("invalid", "static", "moving")
 
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def train_split_path(dataset_root):
+    """On-disk training split folder (ucfsports: training/, dhf1k: train/)."""
+    return Path(dataset_root).expanduser().resolve() / TRAIN_SPLIT_DIR
+
+
+def check_video_layout(split_dir):
+    """Fail early if any video folder lacks the expected subfolders."""
+    videos = sorted(p for p in Path(split_dir).iterdir() if p.is_dir())
+    if not videos:
+        raise FileNotFoundError(f"No video folders found in {split_dir}")
+    bad = [
+        f"{v.name} (missing {', '.join(s for s in REQUIRED_SUBDIRS if not (v / s).is_dir())})"
+        for v in videos
+        if not all((v / s).is_dir() for s in REQUIRED_SUBDIRS)
+    ]
+    if bad:
+        shown = "; ".join(bad[:5]) + (f"; ... {len(bad) - 5} more" if len(bad) > 5 else "")
+        raise FileNotFoundError(
+            f"{len(bad)}/{len(videos)} videos in {split_dir} do not match the "
+            f"<video>/{{{','.join(REQUIRED_SUBDIRS)}}} layout: {shown}"
+        )
 
 
 def digest_json(value):
@@ -243,7 +287,7 @@ def prepare_directory(path, overwrite):
 def validate_output_location(args):
     output = Path(args.output_dir).expanduser().resolve()
     dataset = Path(args.dataset_root).expanduser().resolve()
-    training = dataset / "train"
+    training = train_split_path(dataset)
     if (
         output == dataset
         or output in dataset.parents
@@ -487,15 +531,17 @@ def natural_key(value):
 
 
 def discover_windows(args):
-    split = args.dataset_root.expanduser().resolve() / "train"
+    split = train_split_path(args.dataset_root)
     if not split.is_dir():
         raise FileNotFoundError(f"Training split missing: {split}")
+    check_video_layout(split)
     windows = []
     frames_by_video = {}
+    too_short = []
     for video in sorted(
         (x for x in split.iterdir() if x.is_dir()), key=lambda x: natural_key(x.name)
     ):
-        images = video / "images"
+        images = video / FRAMES_SUBDIR
         if not images.is_dir():
             continue
         frames = sorted(
@@ -507,14 +553,25 @@ def discover_windows(args):
             key=lambda p: natural_key(p.name),
         )
         if len(frames) < args.window_len:
+            too_short.append(f"{video.name}({len(frames)})")
             continue
         frames_by_video[video.name] = frames
         for start in range(0, len(frames) - args.window_len + 1, args.stride):
             windows.append((video.name, start))
             if args.max_windows and len(windows) >= args.max_windows:
                 return windows, frames_by_video
+    if too_short:
+        # UCF Sports has many short clips; make the exclusion visible.
+        print(
+            f"NOTE: {len(too_short)} video(s) in {split} have fewer than "
+            f"--window-len {args.window_len} frames and were skipped: "
+            + ", ".join(too_short[:10])
+            + (" ..." if len(too_short) > 10 else ""),
+            file=sys.stderr,
+            flush=True,
+        )
     if not windows:
-        raise ValueError("No complete training RGB windows found.")
+        raise ValueError(f"No complete training RGB windows found in {split}.")
     return windows, frames_by_video
 
 
@@ -1614,7 +1671,7 @@ def extract_window_descriptors(args, directory, con):
         target = row["target_index"]
         previous = target - max(args.flow_gaps)
         pair = next(p for p in meta["pairs"] if p["gap"] == max(args.flow_gaps))
-        images = args.dataset_root.expanduser().resolve() / "train" / row["video"] / "images"
+        images = train_split_path(args.dataset_root) / row["video"] / FRAMES_SUBDIR
         keys = [p["raw_pair_key"] for p in meta["pairs"]]
         models = {"pairs": [{"frame_gap": g, "used": "viewer_not_prepared"} for g in args.flow_gaps],
                   "pair_keys": keys, "viewer_flow_prepared": False}
@@ -2017,7 +2074,12 @@ def parser():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--dataset-root", type=Path, default=DEFAULT_ROOT)
+    p.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=DEFAULT_ROOT,
+        help=f"{dataset_name} root containing {TRAIN_SPLIT_DIR}/<video>/{FRAMES_SUBDIR}/.",
+    )
     p.add_argument("--from-window-cache", type=Path,
                    help="Cluster saved descriptors from an exact index.sqlite, namespace or cache root; no flow extraction during clustering.")
     p.add_argument("--allow-partial-cache", action="store_true",

@@ -17,7 +17,7 @@ python explanation_report.py \
   --dataset-dir /data/quantization/zaima/videosal_datasets/dhf1k/train \
   --video-id 020 \
   --frame-name 0032.png \
-  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261208_115849/epoch_020.pth \
+  --checkpoint "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_interpretable.pth" \
   --query-patch-count 5 \
   --api-image-max-side 256 \
   --api-jpeg-quality 90 \
@@ -28,4 +28,4 @@ python explanation_report.py \
   --temporal-viewer-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/view_temporal_clusters.py \
 
 # View report
-python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/report_builder/pattern_report_outputs/020_0032.png_stage3
+python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/report_builder/pattern_report_outputs/020_0032.png

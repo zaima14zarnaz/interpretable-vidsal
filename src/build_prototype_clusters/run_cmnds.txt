@@ -8,14 +8,14 @@ python form_patch_clusters.py \
     --gpu 0 \
     --clustering finch \
     --finch-level 0 \
-    --output-dir /data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
+    --output-dir /data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
 
 # To view the patch clusters
 python view_patch_clusters.py \
-    --cluster-dir /data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
+    --cluster-dir /data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
 
 # To form temporal clusters at difference FINCH levels
-export DHF1K_ROOT=/data/quantization/zaima/videosal_datasets/dhf1k
+export DHF1K_ROOT=/data/quantization/zaima/videosal_datasets/ucfsports
 
 
 python form_temporal_clusters.py \
@@ -44,9 +44,9 @@ nohup python cache_optical_flow.py \
   --bank-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters" \
   --dataset-root "$DHF1K_ROOT" \
   --cache-root "$DHF1K_ROOT/cached_temporal_feats" \
-  --splits train val \
+  --splits train test \
   --augmentations original hflip \
-  --expected-clusters 1034 \
+  --expected-clusters 1056 \
   --stride 1 \
   > out.log 2>&1 &
 

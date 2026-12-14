@@ -1,0 +1,28 @@
+{
+  "estimator": {
+    "backend": "opencv_cuda",
+    "bidirectional": true,
+    "canvas": [
+      224,
+      384
+    ],
+    "cuda_implementation": "bidirectional_grayscale_farneback_v1",
+    "estimator": "farneback-cuda",
+    "flow_units": "canvas pixels over recorded frame interval",
+    "input": "RGB uint8; cv2 INTER_LINEAR canvas resize before grayscale",
+    "opencv_build_sha256": "71a4736cef396dcb7bbbd1319b494572716b55b4e3c3553eec046b3b13b3591e",
+    "opencv_version": "4.15.0-dev",
+    "parameters": {
+      "fast_pyramids": false,
+      "flags": 0,
+      "iterations": 3,
+      "levels": 3,
+      "poly_n": 5,
+      "poly_sigma": 1.2,
+      "pyr_scale": 0.5,
+      "winsize": 15
+    }
+  },
+  "schema": "bidirectional_selected_rgb_flow_npz_v2",
+  "storage_dtype": "float32"
+}

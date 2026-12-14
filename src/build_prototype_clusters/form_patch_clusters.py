@@ -80,26 +80,71 @@ else:
         fit_finch as fit_finch,
     )
 
+dataset_name = "ucfsports"# "dhf1k"
+
 DEFAULT_SOURCE_DB = Path(
-    "/data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/prototype_graph_outputs/graph.sqlite"
+    f"/data/quantization/zaima/videosal_datasets/{dataset_name}/explanation_graphs/prototype_graph_outputs/graph.sqlite"
 )
 # Legacy graph-built bank. Cache mode defaults to a different path so the old bank is never overwritten.
 DEFAULT_OUTPUT_DIR = Path(
-    "/data/quantization/zaima/videosal_datasets/dhf1k/patch_cluster"
+    f"/data/quantization/zaima/videosal_datasets/{dataset_name}/patch_cluster"
 )
 DEFAULT_CACHE_OUTPUT_DIR = Path(
-    "/data/quantization/zaima/videosal_datasets/dhf1k/patch_cluster_frozen_ref"
+    f"/data/quantization/zaima/videosal_datasets/{dataset_name}/patch_cluster_frozen_ref"
 )
-DEFAULT_DATASET_ROOT = Path("/data/quantization/zaima/videosal_datasets/dhf1k")
+DEFAULT_DATASET_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
 DEFAULT_CACHE_ROOT = Path(
-    "/data/quantization/zaima/videosal_datasets/dhf1k/cached_vis_feats"
+    f"/data/quantization/zaima/videosal_datasets/{dataset_name}/cached_vis_feats"
 )
 # Same Kinetics VideoSwin pack as train.py / FrozenBackboneFeatureCache.
 DEFAULT_REFERENCE_CHECKPOINT = Path(
     "/data/quantization/zaima/videoswin/swin_small_patch244_window877_kinetics400_1k.pth"
 )
+# Per-dataset split folder names. Canonical split names ("train"/"test") map
+# to the on-disk folder under DEFAULT_DATASET_ROOT.
+#   dhf1k:     <root>/train/<video>/{images,fixation,maps}
+#   ucfsports: <root>/training/<video>/{images,fixation,maps}
+#              <root>/testing/<video>/{images,fixation,maps}
+SPLIT_DIRS = {
+    "dhf1k": {"train": "train", "training": "train"},
+    "ucfsports": {
+        "train": "training",
+        "training": "training",
+        "test": "testing",
+        "testing": "testing",
+    },
+}
+TRAIN_SPLIT_DIRS = {"train", "training"}
+FRAMES_SUBDIR = "images"
+FIXATION_SUBDIR = "fixation"
+SALIENCY_SUBDIR = "maps"
 FORMAT_VERSION = "fixed_stage4_patch_clusters_v1"
 SRC_DIR = Path(__file__).resolve().parents[1]
+
+
+def resolve_split_dir_name(split: str) -> str:
+    """Map a canonical split name to this dataset's on-disk split folder."""
+    key = str(split).strip().lower()
+    return SPLIT_DIRS.get(dataset_name, {}).get(key, key)
+
+
+def check_video_layout(split_dir: Path) -> None:
+    """Fail early if videos under split_dir lack the expected subfolders."""
+    videos = sorted(p for p in split_dir.iterdir() if p.is_dir())
+    if not videos:
+        raise FileNotFoundError(f"No video folders found in {split_dir}")
+    required = (FRAMES_SUBDIR, FIXATION_SUBDIR, SALIENCY_SUBDIR)
+    bad = [
+        f"{v.name} (missing {', '.join(s for s in required if not (v / s).is_dir())})"
+        for v in videos
+        if not all((v / s).is_dir() for s in required)
+    ]
+    if bad:
+        shown = "; ".join(bad[:5]) + (f"; ... {len(bad) - 5} more" if len(bad) > 5 else "")
+        raise FileNotFoundError(
+            f"{len(bad)}/{len(videos)} videos in {split_dir} do not match the "
+            f"<video>/{{{','.join(required)}}} layout: {shown}"
+        )
 
 
 def now():
@@ -698,13 +743,18 @@ def extract_from_training_cache(args, directory, destination):
     )
     from pre_process.dataloader import DatasetLoader
 
-    split = str(args.split)
-    if split != "train":
-        raise ValueError("Cache mode uses training data only; set --split train.")
+    # ucfsports: "train" -> "training"; dhf1k: "train" -> "train".
+    split = resolve_split_dir_name(args.split)
+    if split not in TRAIN_SPLIT_DIRS:
+        raise ValueError(
+            f"Cache mode uses training data only; got --split {args.split!r} "
+            f"(-> {split!r}). Use --split train."
+        )
     dataset_root = Path(args.dataset_root).expanduser().resolve()
     split_dir = dataset_root / split
     if not split_dir.is_dir():
         raise FileNotFoundError(f"Training split not found: {split_dir}")
+    check_video_layout(split_dir)
 
     resize_to = tuple(int(x) for x in args.resize_to)
     if len(resize_to) != 2 or min(resize_to) < 1:
@@ -849,7 +899,9 @@ def extract_from_training_cache(args, directory, destination):
         input_h, input_w = int(rgb_hwc.shape[0]), int(rgb_hwc.shape[1])
         target_index = int(start) + int(args.window_len) - 1
         target_name = str(frame_names[-1])
-        source_path = str((split_dir / video_id / "images" / target_name).resolve())
+        source_path = str(
+            (split_dir / video_id / FRAMES_SUBDIR / target_name).resolve()
+        )
         destination.execute(
             "INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -1166,9 +1218,17 @@ def parser():
         "--dataset-root",
         type=Path,
         default=DEFAULT_DATASET_ROOT,
-        help="DHF1K root containing train/",
+        help=(
+            f"Dataset root ({dataset_name}); contains "
+            f"{SPLIT_DIRS.get(dataset_name, {}).get('train', 'train')}/<video>/"
+            f"{{{FRAMES_SUBDIR},{FIXATION_SUBDIR},{SALIENCY_SUBDIR}}}"
+        ),
     )
-    p.add_argument("--split", default="train", help="Cache mode split (training only).")
+    p.add_argument(
+        "--split",
+        default="train",
+        help="Cache mode split (training only). 'train' maps to 'training/' for ucfsports.",
+    )
     p.add_argument("--window-len", type=int, default=32)
     p.add_argument(
         "--stride",
