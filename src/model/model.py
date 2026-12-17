@@ -90,6 +90,78 @@ else:
     from losses import VisualConceptLossMixin, TemporalConceptLossMixin
 
 
+# ---------------------------------------------------------------------------
+# Dataset selection (--dataset dhf1k | ucfsports in train.py / evaluation.py).
+# DHF1K paths are the reference; ucfsports paths are derived from them by
+# swapping the "dhf1k" directory for "ucfsports" and the split folders
+# train/val for training/testing. Temporal window caches store split LABELS,
+# not folder names: cache_optical_flow.py writes ucfsports as train/test.
+# ---------------------------------------------------------------------------
+SUPPORTED_DATASETS = ("dhf1k", "ucfsports")
+DEFAULT_DATASET = "dhf1k"
+_DATASET_DIR_NAMES = {"dhf1k": "dhf1k", "ucfsports": "ucfsports"}
+_DATASET_SPLIT_DIRS = {
+    "dhf1k": {"train": "train", "val": "val"},
+    "ucfsports": {"train": "training", "val": "testing"},
+}
+# Split labels stored in the optical-flow window cache index (windows.split).
+TEMPORAL_SPLIT_LABELS = {
+    "dhf1k": {"train": "train", "val": "val"},
+    "ucfsports": {"train": "train", "val": "test"},
+}
+
+
+def _check_dataset(dataset: str) -> str:
+    if dataset not in SUPPORTED_DATASETS:
+        raise ValueError(
+            f"Unknown dataset {dataset!r}; expected one of {SUPPORTED_DATASETS}."
+        )
+    return dataset
+
+
+def dataset_path(dhf1k_path: Union[str, os.PathLike], dataset: str) -> str:
+    """Map a DHF1K path to the same location for ``dataset``.
+
+    Path components equal to "dhf1k" become the dataset folder, and split
+    folders "train"/"val" become that dataset's split folders. Other parts are
+    unchanged, so dhf1k returns the input path as-is.
+    """
+    _check_dataset(dataset)
+    path = str(dhf1k_path)
+    if dataset == "dhf1k":
+        return path
+    split_dirs = {
+        _DATASET_SPLIT_DIRS["dhf1k"][s]: _DATASET_SPLIT_DIRS[dataset][s]
+        for s in ("train", "val")
+    }
+    parts = list(Path(path).parts)
+    if "dhf1k" not in parts:
+        raise ValueError(f"Expected a DHF1K path containing a 'dhf1k' folder: {path}")
+    mapped = [
+        _DATASET_DIR_NAMES[dataset]
+        if part == "dhf1k"
+        else split_dirs.get(part, part)
+        for part in parts
+    ]
+    return str(Path(*mapped))
+
+
+def temporal_bank_cluster_count(cluster_dir: Union[str, os.PathLike]) -> int:
+    """Number of fixed temporal clusters recorded in a flow-only bank manifest."""
+    manifest_path = Path(cluster_dir).expanduser() / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Temporal cluster bank manifest not found: {manifest_path}. "
+            "Build the bank with form_temporal_clusters.py or pass "
+            "--temporal-cluster-dir / --temporal-expected-clusters."
+        )
+    manifest = json.loads(manifest_path.read_text())
+    count = manifest.get("num_prototypes")
+    if not isinstance(count, int) or count < 1:
+        raise ValueError(f"Temporal bank manifest has no valid num_prototypes: {manifest_path}")
+    return count
+
+
 # Cache helpers remain importable from model.model for existing callers.
 if __package__:
     from .backbone_feature_cache import (

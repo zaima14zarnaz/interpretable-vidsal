@@ -13,6 +13,8 @@ Edit the module-level constants below (especially CHECKPOINT_PATH) and run:
     python evaluation.py --stage_map_eval M_tmp       # stage-4 temporal priority alone
     python evaluation.py --stage_map_eval M_vis       # stage-4 visual priority alone
     python evaluation.py --stage_map_eval M_pos       # stage-4 position prior alone
+    python evaluation.py --dataset ucfsports --checkpoint /path/to/best.pth
+                                                      # ucfsports/testing + ucfsports caches, DHF1K banks
 
 --stage_map_eval stage3|stage4 scores a decoder gate instead of the final map:
 the last frame's gate (prediction_out["stage_patch_priority_gates"][stage], the
@@ -81,10 +83,14 @@ CHECKPOINT_PATH = (
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/empty_prot_ckpt.pth"
     # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/random_prot_ckpt.pth"
     # "/data/quantization/zaima/videosal_datasets/dhf1k/proto_replaced/projection/projected_best_dhf1k.pth"
-    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_interpretable.pth"
+    # "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_interpretable.pth"
     # "/data/quantization/zaima/videosal_datasets/dhf1k/proto_replaced/projection/projected_best_dhf1k.pth"
+    "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/ucfsports.pth"
 )
-VAL_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/val"  # "/data/quantization/zaima/videosal_datasets/ucfsports/testing"
+# DHF1K reference path; --dataset ucfsports maps it to .../ucfsports/testing.
+DATASET = train_cfg.DEFAULT_DATASET
+DHF1K_VAL_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/val"
+VAL_DATASET_DIR = DHF1K_VAL_DATASET_DIR
 WINDOW_LEN = train_cfg.WINDOW_LEN
 BATCH_SIZE = train_cfg._dataloader_batch_size()
 NUM_WORKERS = train_cfg.NUM_WORKERS
@@ -106,7 +112,20 @@ VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE = (
     train_cfg.VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE
 )
 VISUAL_CLUSTER_SEED = train_cfg.VISUAL_CLUSTER_SEED
-TEMPORAL_VAL_SPLIT = "val"
+TEMPORAL_VAL_SPLIT = train_cfg.TEMPORAL_VAL_SPLIT
+
+
+def configure_dataset(dataset: str) -> None:
+    """Use ``dataset``'s validation split and caches; banks stay DHF1K (see train.py)."""
+    global DATASET, VAL_DATASET_DIR, TEMPORAL_CACHE_DIR, TEMPORAL_CLUSTER_DIR
+    global TEMPORAL_EXPECTED_CLUSTERS, TEMPORAL_VAL_SPLIT
+    train_cfg.configure_dataset(dataset)
+    DATASET = dataset
+    VAL_DATASET_DIR = train_cfg.dataset_path(DHF1K_VAL_DATASET_DIR, dataset)
+    TEMPORAL_CACHE_DIR = train_cfg.TEMPORAL_CACHE_DIR
+    TEMPORAL_CLUSTER_DIR = train_cfg.TEMPORAL_CLUSTER_DIR
+    TEMPORAL_EXPECTED_CLUSTERS = train_cfg.TEMPORAL_EXPECTED_CLUSTERS
+    TEMPORAL_VAL_SPLIT = train_cfg.TEMPORAL_VAL_SPLIT
 
 # --stage_map_eval post-processing for the stage3 / stage4 gate maps.
 # M_* are single-source stage-4 maps: name -> source in GATE_SOURCES.
@@ -554,7 +573,7 @@ def build_val_loader() -> Tuple[DataLoader, DatasetLoader]:
     val_dataset = DatasetLoader(
         VAL_DATASET_DIR,
         window_len=WINDOW_LEN,
-        stride=32,
+        stride=1,
         random_train_sampling=False,
         return_sample_metadata=need_metadata,
     )
@@ -568,11 +587,13 @@ def build_val_loader() -> Tuple[DataLoader, DatasetLoader]:
         loader_kwargs["persistent_workers"] = True
         loader_kwargs["prefetch_factor"] = 4
 
-    val_loader = DataLoader(
+    # Same-size batches (UCF Sports has several resolutions; see train.py).
+    val_loader = train_cfg.make_video_loader(
         val_dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
-        **loader_kwargs,
+        loader_kwargs=loader_kwargs,
+        name="Val",
     )
     return val_loader, val_dataset
 
@@ -604,6 +625,11 @@ def evaluate_checkpoint(
     backbone_device, head_device = _resolve_devices()
     device = head_device
     print(f"Backbone device: {backbone_device} | Head device: {head_device}")
+    print(
+        f"Dataset: {DATASET} | val={VAL_DATASET_DIR} | "
+        f"temporal_cluster_dir={TEMPORAL_CLUSTER_DIR} | "
+        f"temporal_cache_dir={TEMPORAL_CACHE_DIR} | temporal_split={TEMPORAL_VAL_SPLIT}"
+    )
     print(f"Loading checkpoint: {checkpoint_path}")
     print(
         "Auxiliary-loss switches | "
@@ -613,6 +639,12 @@ def evaluate_checkpoint(
     )
 
     checkpoint = train_cfg._read_checkpoint(checkpoint_path)
+    trained_on = checkpoint.get("dataset")
+    if trained_on is not None and trained_on != DATASET:
+        print(
+            f"NOTE: checkpoint was trained with --dataset {trained_on}; "
+            f"evaluating on {DATASET}."
+        )
     model_kwargs = get_model_kwargs()
     saved_config = checkpoint.get("model_config") or {}
     decoder_config = {}
@@ -705,7 +737,10 @@ def evaluate_checkpoint(
 
     results: Dict[str, Any] = {
         "checkpoint": str(Path(checkpoint_path).resolve()),
+        "dataset": DATASET,
         "val_dir": VAL_DATASET_DIR,
+        "temporal_cluster_dir": TEMPORAL_CLUSTER_DIR if TEMPORAL_CONCEPTS_ON else None,
+        "temporal_val_split": TEMPORAL_VAL_SPLIT,
         "num_samples": len(val_dataset),
         "num_windows": len(val_dataset),
         "window_len": WINDOW_LEN,
@@ -757,6 +792,21 @@ def evaluate_checkpoint(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
+        "--dataset",
+        choices=train_cfg.SUPPORTED_DATASETS,
+        default=train_cfg.DEFAULT_DATASET,
+        help=(
+            "dhf1k: DHF1K val and caches. ucfsports: ucfsports/testing with the "
+            "ucfsports caches and the DHF1K cluster banks. "
+            f"Default: {train_cfg.DEFAULT_DATASET}."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint",
+        default=CHECKPOINT_PATH,
+        help=f"Checkpoint to evaluate. Default: {CHECKPOINT_PATH}",
+    )
+    parser.add_argument(
         "--stage_map_eval",
         choices=STAGE_MAP_CHOICES,
         default="final",
@@ -788,8 +838,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    configure_dataset(args.dataset)
     evaluate_checkpoint(
-        CHECKPOINT_PATH,
+        args.checkpoint,
         stage_map_eval=args.stage_map_eval,
         ablation=args.gate_ablation,
         ablation_stages=args.ablation_stages,

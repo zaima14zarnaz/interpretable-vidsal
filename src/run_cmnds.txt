@@ -39,6 +39,7 @@ python view_temporal_clusters.py \
 
 #Cache temporal features (optical flow)
 # --gpu accelerates Torch patch pooling; Farneback bank flow stays OpenCV CPU.
+# 1) Build DHF1K cache
 DHF1K_ROOT=/data/quantization/zaima/videosal_datasets/dhf1k
 
 nohup python cache_optical_flow.py \
@@ -52,20 +53,32 @@ nohup python cache_optical_flow.py \
   --stride 1 \
   > out.log 2>&1 &
 
+# 2) Build UCFSports cache
+python cache_optical_flow.py \
+  --bank-dir /data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters \
+  --dataset-root /data/quantization/zaima/videosal_datasets/ucfsports \
+  --cache-root /data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats \
+  --splits train test --augmentations original hflip --stride 1 --window-len 32 --gpu 0
+
 # Training:
 
-# 1) Initial phase
+# 1) Initial phase DHF1k
 nohup python train.py \
   --phase initial \
   --temporal-cache-dir /data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats/optical_flow_training_inputs_v1/d4c177f38f0aa32708621c32d4fe8ab478147628e560ea8d043faf74d3a7f627 > out.log 2>&1 &
-# 2) Finetune phase
+# 2) Finetune phase DHF1k
 nohup python train.py \
   --phase finetune \
-  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261211_213819/epoch_110.pth \
+  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261215_022415/epoch_131.pth \
   --temporal-cache-dir /data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats/optical_flow_training_inputs_v1/d4c177f38f0aa32708621c32d4fe8ab478147628e560ea8d043faf74d3a7f627 > out.log 2>&1 &
+# Finetune for ucfsports
+python train.py --phase finetune --dataset ucfsports --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/dhf1k_initial.pth \
+  --temporal-cache-dir /data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats/optical_flow_training_inputs_v1/533340dda35475509683ed77becbdf8284cbec2a9f35d809b87662e6abec49da
+  --temporal-cluster-dir /data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters 
 
 # Evaluation:
-python evaluation.py
+python evaluation.py --dataset ucfsports --checkpoint training_outputs/ckpts/<run>/best_checkpoint.pth
+
 
 # Ablations:
 

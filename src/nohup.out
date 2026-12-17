@@ -120,3 +120,34 @@ Traceback (most recent call last):
   File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/optim/adam.py", line 682, in _multi_tensor_adam
     torch._foreach_add_(
 KeyboardInterrupt
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/timm/models/layers/__init__.py:49: FutureWarning: Importing from timm.models.layers is deprecated, please import via timm.layers
+  warnings.warn(f"Importing from {__name__} is deprecated, please import via timm.layers", FutureWarning)
+Using single device: cuda:1 (gpu=1)
+Training phase: initial | epochs=200 | lr=5.0e-05 | weight_decay=1.0e-04
+Dataset: ucfsports | train=/data/quantization/zaima/videosal_datasets/ucfsports/training | val=/data/quantization/zaima/videosal_datasets/ucfsports/testing | temporal_cluster_dir=/data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/temporal_clusters | temporal_cache_dir=/data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats | temporal_splits=train/test | temporal_clusters=1056 | freeze_backbone=True | finetune_lr=5.0e-06
+Run checkpoints will be saved to: training_outputs/ckpts/20261214_174556
+Auxiliary-loss switches | visual_concept_on=True | temporal_concepts_on=True | priority_map_loss_weight=0.1 | top_k=3
+Dense-loss warmup | epochs 1-0: lambda_dense/kl/cc/nss/similarity, side_stage_weights, priority_map_loss_weight, and priority_loss_weight = 0; from epoch 1: restore LOSS_LAMBDA values
+Stage4 prototype-bank coupling | init_from_bank=True | anchor_cls_weight=0.1 | anchor_proto_weight=0.1
+Stage4 fixed patch clusters | dir=/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0 | max_patches_per_prototype=0 | seed=42
+Appearance CSV logging (train-epoch measurements in val_metrics_hw2.csv) | App_loss_patch_count = sum of evaluated stage4 query patches from main training forwards only (one count per query; exclude flips/validation); app_loss = patch-weighted mean of raw stage4 loss_visual_appearance (before visual_appearance weight and before grad-accum scaling). Route into the optimizer: loss_visual_appearance -> w_visual_appearance * loss inside stage4 loss_total_concept -> mean over stages in _aggregate_concept_total_loss -> loss_total (not added again). With four stages, stage4 appearance is divided by 4; weights are not re-scaled to compensate. Prior CSV rows keep their old definitions and are not rewritten.
+Train: 5 frame sizes (360x480:8, 404x720:44, 480x720:21, 488x720:2, 576x720:14); batching by size so clips are never padded.
+Val: 5 frame sizes (360x480:242, 404x720:781, 480x720:146, 488x720:174, 576x720:183); batching by size so clips are never padded.
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/functional.py:505: UserWarning: torch.meshgrid: in an upcoming release, it will be required to pass the indexing argument. (Triggered internally at /pytorch/aten/src/ATen/native/TensorShape.cpp:4382.)
+  return _VF.meshgrid(tensors, **kwargs)  # type: ignore[attr-defined]
+Train: 89 windows (/data/quantization/zaima/videosal_datasets/ucfsports/training) | Val: 1526 windows (/data/quantization/zaima/videosal_datasets/ucfsports/testing) | window_len=32
+load model from: /data/quantization/zaima/videoswin/swin_small_patch244_window877_kinetics400_1k.pth
+Traceback (most recent call last):
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 3151, in <module>
+    main()
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 2768, in main
+    model = build_model(backbone_device, head_device, model_kwargs=model_kwargs)
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/train.py", line 421, in build_model
+    return ExplainableVidSalModel(**kwargs).to_split_devices(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/model.py", line 645, in __init__
+    self.concept_creations[stage] = VisualConceptCreation(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/model.py", line 1609, in __init__
+    self.load_visual_patch_clusters()
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/model.py", line 2544, in load_visual_patch_clusters
+    rows = cursor.fetchmany(16384)
+KeyboardInterrupt

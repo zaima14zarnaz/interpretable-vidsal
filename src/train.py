@@ -32,7 +32,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.amp import GradScaler, autocast
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 from tqdm import tqdm
 
 from pre_process.collate import video_saliency_collate_fn
@@ -48,6 +48,11 @@ from model.model import (
     ExplainableVidSalModel,
     pack_temporal_flow_batch,
     DEFAULT_PATCH_CLUSTER_DIR,
+    DEFAULT_DATASET,
+    SUPPORTED_DATASETS,
+    TEMPORAL_SPLIT_LABELS,
+    dataset_path,
+    temporal_bank_cluster_count,
     VisualConceptCreation,
     build_patch_cluster_reference_checkpoint_metadata,
     CACHE_ROOT as DEFAULT_BACKBONE_FEATURE_CACHE_ROOT,
@@ -65,23 +70,21 @@ torch.backends.cudnn.allow_tf32 = True
 # Hide i8 when stdout is redirected (e.g. nohup ... > out.log).
 SHOW_PROGRESS_BAR = sys.stdout.isatty()
 
-TRAIN_DATASET_DIR = (
-    # "/data/quantization/zaima/videosal_datasets/hollywood2/videos/training"
-    # "/data/quantization/zaima/videosal_datasets/ucfsports/training"
-    "/data/quantization/zaima/videosal_datasets/dhf1k/train"
-)
-VAL_DATASET_DIR = (
-    # "/data/quantization/zaima/videosal_datasets/hollywood2/videos/testing"
-    # "/data/quantization/zaima/videosal_datasets/ucfsports/testing"
-    "/data/quantization/zaima/videosal_datasets/dhf1k/val"
-)
+# --dataset selects the paths below. These DHF1K values are the reference;
+# configure_dataset("ucfsports") maps data and caches to ucfsports (see
+# model.model.dataset_path) and keeps the DHF1K visual/temporal cluster banks.
+DATASET = DEFAULT_DATASET
+DHF1K_TRAIN_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/train"
+DHF1K_VAL_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/val"
+TRAIN_DATASET_DIR = DHF1K_TRAIN_DATASET_DIR
+VAL_DATASET_DIR = DHF1K_VAL_DATASET_DIR
 WINDOW_LEN = 32
 
 INITIAL_EPOCHS = 200
 FINETUNE_EPOCHS = 200
 RESUME_EPOCHS = 100
 BATCH_SIZE = 4  # effective optimizer batch size
-FREEZE_BACKBONE = True
+FREEZE_BACKBONE = False
 # When fine-tuning the backbone, use a smaller per-forward micro-batch and accumulate
 # gradients so the optimizer still sees BATCH_SIZE samples per step.
 MICRO_BATCH_SIZE = 2
@@ -118,7 +121,7 @@ VISUAL_ANCHOR_PROTO_WEIGHT = 0.1
 VISUAL_ANCHOR_POOL_PER_CLUSTER = 32
 VISUAL_ANCHOR_BATCH_SIZE = 512
 LR = 5e-5
-FINETUNE_LR = 5e-6
+FINETUNE_LR = 5e-5
 WEIGHT_DECAY = 1e-4
 NUM_WORKERS = 4
 SEED = 42
@@ -146,19 +149,26 @@ DEFAULT_GPU_ID = 1
 VISUAL_CONCEPT_ON = True
 # Enable the temporal bank by default; --no-temporal-concepts is an ablation.
 TEMPORAL_CONCEPTS_ON = True
-TEMPORAL_CACHE_DIR = (
+DHF1K_TEMPORAL_CACHE_DIR = (
     "/data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats"
 )
-TEMPORAL_CLUSTER_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters"
+DHF1K_TEMPORAL_CLUSTER_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters"
+DHF1K_TEMPORAL_EXPECTED_CLUSTERS = 1034
+TEMPORAL_CACHE_DIR = DHF1K_TEMPORAL_CACHE_DIR
+TEMPORAL_CLUSTER_DIR = DHF1K_TEMPORAL_CLUSTER_DIR
 TEMPORAL_TOP_K = 3  # None inherits MODEL_TOP_K.
-TEMPORAL_EXPECTED_CLUSTERS = 1034
+# ucfsports: None -> read num_prototypes from its bank manifest at startup.
+TEMPORAL_EXPECTED_CLUSTERS: Optional[int] = DHF1K_TEMPORAL_EXPECTED_CLUSTERS
+# Window-cache split labels (ucfsports stores train/test, not training/testing).
+TEMPORAL_TRAIN_SPLIT = TEMPORAL_SPLIT_LABELS[DEFAULT_DATASET]["train"]
+TEMPORAL_VAL_SPLIT = TEMPORAL_SPLIT_LABELS[DEFAULT_DATASET]["val"]
 TEMPORAL_LOSS_WEIGHTS = {
     "temporal": 0.1,
     "temporal_div": 1.0,
     "temporal_optical_flow": 1.0,
 }
 MODEL_TOP_K = 3  # Shared by train/eval; recorded in new checkpoints.
-MASK_ONLY_DECODER = True
+MASK_ONLY_DECODER = True 
 
 # Last-slice residual priority masking at stages3/4:
 # guided_last = base_last * ((1 - strength) + strength * priority_mask)
@@ -253,6 +263,59 @@ LOSS_LAMBDA = {
 }
 
 
+
+def configure_dataset(dataset: str) -> None:
+    """Point dataset and cache paths at ``dataset``.
+
+    dhf1k keeps the DHF1K constants above unchanged. ucfsports is a fine-tune
+    of the DHF1K checkpoint: it reads ucfsports/{training,testing} and the
+    ucfsports caches (optical-flow windows built against the DHF1K temporal
+    bank, and ucfsports/cached_vis_feats), but keeps the DHF1K visual and
+    temporal cluster banks, so the checkpoint's learned prototypes keep their
+    meaning. The backbone stays frozen and FINETUNE_LR is unchanged.
+    Call before building the argument parser so its defaults follow.
+    """
+    global DATASET, TRAIN_DATASET_DIR, VAL_DATASET_DIR, BACKBONE_FEATURE_CACHE_ROOT
+    global TEMPORAL_CACHE_DIR, TEMPORAL_CLUSTER_DIR, TEMPORAL_EXPECTED_CLUSTERS
+    global TEMPORAL_TRAIN_SPLIT, TEMPORAL_VAL_SPLIT
+    if dataset not in SUPPORTED_DATASETS:
+        raise ValueError(f"--dataset must be one of {SUPPORTED_DATASETS}, got {dataset!r}.")
+    DATASET = dataset
+    TRAIN_DATASET_DIR = dataset_path(DHF1K_TRAIN_DATASET_DIR, dataset)
+    VAL_DATASET_DIR = dataset_path(DHF1K_VAL_DATASET_DIR, dataset)
+    # Caches follow the dataset ...
+    TEMPORAL_CACHE_DIR = dataset_path(DHF1K_TEMPORAL_CACHE_DIR, dataset)
+    BACKBONE_FEATURE_CACHE_ROOT = dataset_path(
+        str(DEFAULT_BACKBONE_FEATURE_CACHE_ROOT), dataset
+    )
+    # ... cluster banks stay DHF1K (VISUAL_CLUSTER_DIR is never remapped).
+    TEMPORAL_CLUSTER_DIR = DHF1K_TEMPORAL_CLUSTER_DIR
+    TEMPORAL_EXPECTED_CLUSTERS = DHF1K_TEMPORAL_EXPECTED_CLUSTERS
+    TEMPORAL_TRAIN_SPLIT = TEMPORAL_SPLIT_LABELS[dataset]["train"]
+    TEMPORAL_VAL_SPLIT = TEMPORAL_SPLIT_LABELS[dataset]["val"]
+
+
+def resolve_temporal_expected_clusters(
+    expected: Optional[int], cluster_dir: Optional[str]
+) -> int:
+    """Explicit count wins; otherwise read the bank manifest (ucfsports default)."""
+    if expected is not None:
+        return int(expected)
+    if not cluster_dir:
+        raise ValueError(
+            "No temporal cluster count: pass --temporal-expected-clusters or "
+            "--temporal-cluster-dir with a bank manifest."
+        )
+    return temporal_bank_cluster_count(cluster_dir)
+
+
+def _parse_dataset_arg(argv: Optional[Sequence[str]] = None) -> str:
+    """Read only --dataset, so the full parser can take dataset-specific defaults."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--dataset", choices=SUPPORTED_DATASETS, default=DEFAULT_DATASET)
+    known, _ = pre.parse_known_args(argv)
+    return known.dataset
+
 def get_model_kwargs(
     *,
     visual_cluster_dir: Optional[str] = None,
@@ -264,7 +327,7 @@ def get_model_kwargs(
     temporal_cache_dir: Optional[str] = None,
     temporal_cluster_dir: Optional[str] = None,
     temporal_top_k: Optional[int] = TEMPORAL_TOP_K,
-    temporal_expected_clusters: int = TEMPORAL_EXPECTED_CLUSTERS,
+    temporal_expected_clusters: Optional[int] = None,
     temporal_loss_weights: Optional[Dict[str, float]] = None,
     window_len: int = WINDOW_LEN,
 ) -> Dict[str, Any]:
@@ -287,6 +350,17 @@ def get_model_kwargs(
         if temporal_concepts_on
         else None
     )
+    resolved_cluster_dir = (
+        TEMPORAL_CLUSTER_DIR if temporal_cluster_dir is None else temporal_cluster_dir
+    )
+    if temporal_expected_clusters is None:
+        temporal_expected_clusters = (
+            resolve_temporal_expected_clusters(
+                TEMPORAL_EXPECTED_CLUSTERS, resolved_cluster_dir
+            )
+            if temporal_concepts_on
+            else (TEMPORAL_EXPECTED_CLUSTERS or DHF1K_TEMPORAL_EXPECTED_CLUSTERS)
+        )
     return {
         "temporal_cache_dir": resolved_temporal_cache,
         "temporal_top_k": temporal_top_k,
@@ -382,6 +456,107 @@ def _dataloader_batch_size() -> int:
     if FREEZE_BACKBONE:
         return BATCH_SIZE
     return MICRO_BATCH_SIZE
+
+
+class SameSizeBatchSampler(Sampler):
+    """Batches only clips with one frame size, so collate never pads them.
+
+    UCF Sports videos come in several resolutions. Padding a smaller clip to
+    the batch size shifts its content on the model canvas, which no longer
+    matches the cached optical flow (computed on the unpadded frame). Each
+    batch therefore draws from one size group; with shuffle, members and batch
+    order are reshuffled every epoch from ``seed``.
+    """
+
+    def __init__(
+        self,
+        groups: Dict[Tuple[int, int], List[int]],
+        batch_size: int,
+        shuffle: bool,
+        seed: int = SEED,
+    ):
+        self.groups = {hw: list(idx) for hw, idx in groups.items() if idx}
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def _batches(self) -> List[List[int]]:
+        rng = np.random.default_rng(self.seed + self._epoch) if self.shuffle else None
+        batches = []
+        for hw in sorted(self.groups):
+            members = list(self.groups[hw])
+            if rng is not None:
+                rng.shuffle(members)
+            batches.extend(
+                members[i : i + self.batch_size]
+                for i in range(0, len(members), self.batch_size)
+            )
+        if rng is not None:
+            rng.shuffle(batches)
+        return batches
+
+    def __iter__(self):
+        batches = self._batches()
+        self._epoch += 1
+        return iter(batches)
+
+    def __len__(self) -> int:
+        return sum(
+            math.ceil(len(idx) / self.batch_size) for idx in self.groups.values()
+        )
+
+
+def _same_size_groups(dataset: DatasetLoader) -> Dict[Tuple[int, int], List[int]]:
+    """Dataset indices grouped by their video's frame (H, W); reads image headers only."""
+    from PIL import Image
+
+    sizes: Dict[str, Tuple[int, int]] = {}
+    groups: Dict[Tuple[int, int], List[int]] = {}
+    for idx in range(len(dataset)):
+        video = (
+            dataset.video_dirs[idx]
+            if dataset.random_train_sampling
+            else dataset.windows[idx][0]
+        )
+        if video not in sizes:
+            first = dataset.video_frame_names[video][0]
+            with Image.open(os.path.join(dataset.dataset_dir, video, "images", first)) as im:
+                width, height = im.size
+            sizes[video] = (int(height), int(width))
+        groups.setdefault(sizes[video], []).append(idx)
+    return groups
+
+
+def make_video_loader(
+    dataset: DatasetLoader,
+    *,
+    batch_size: int,
+    shuffle: bool,
+    loader_kwargs: Dict[str, Any],
+    name: str = "",
+    seed: int = SEED,
+) -> DataLoader:
+    """Plain DataLoader when every video has one frame size (DHF1K, unchanged);
+    otherwise batches grouped by frame size so no clip is spatially padded."""
+    groups = _same_size_groups(dataset)
+    if len(groups) <= 1:
+        return DataLoader(
+            dataset, batch_size=batch_size, shuffle=shuffle, **loader_kwargs
+        )
+    summary = ", ".join(
+        f"{h}x{w}:{len(idx)}" for (h, w), idx in sorted(groups.items())
+    )
+    print(
+        f"{name or 'Loader'}: {len(groups)} frame sizes ({summary}); "
+        "batching by size so clips are never padded.",
+        flush=True,
+    )
+    return DataLoader(
+        dataset,
+        batch_sampler=SameSizeBatchSampler(groups, batch_size, shuffle, seed),
+        **loader_kwargs,
+    )
 
 
 def _grad_accum_steps() -> int:
@@ -814,15 +989,23 @@ def _resolve_temporal_cache_dir(
         )
     )
     matches = []
+    rejected = []
     for candidate in candidates:
         manifest = json.loads((candidate / "manifest.json").read_text())
         contract = manifest.get("contract", {})
+        built_from = manifest.get("bank_directory", "?")
         if (
             manifest.get("schema") != "optical_flow_training_inputs_v1"
             or manifest.get("status") != "complete"
         ):
+            rejected.append(
+                f"{candidate.name[:12]}: status={manifest.get('status')!r} (not complete) | bank={built_from}"
+            )
             continue
         if int(contract.get("window_len", -1)) != window_len:
+            rejected.append(
+                f"{candidate.name[:12]}: window_len={contract.get('window_len')} != {window_len} | bank={built_from}"
+            )
             continue
         if bank is not None and any(
             (
@@ -839,14 +1022,25 @@ def _resolve_temporal_cache_dir(
                 ),
             )
         ):
+            rejected.append(
+                f"{candidate.name[:12]}: built against a different temporal bank ({built_from}), "
+                f"not {cluster_dir}"
+            )
             continue
         matches.append(candidate)
     if len(matches) != 1:
+        splits = " ".join(TEMPORAL_SPLIT_LABELS[DATASET].values())
+        found = (
+            "\n  Caches found and rejected:\n    " + "\n    ".join(rejected)
+            if rejected
+            else "\n  No cache namespaces exist under this root yet."
+        )
         raise ValueError(
-            f"Expected one complete temporal cache for window_len={window_len} and the selected bank under {root}; found {len(matches)}. "
-            "Pass --temporal-cache-dir pointing directly to the matching namespace. "
-            "Generate coverage with cache_optical_flow.py --window-len <model length> --stride 1 "
-            "--splits train val --augmentations original hflip."
+            f"Expected one complete temporal cache for window_len={window_len} and the selected bank under {root}; found {len(matches)}."
+            f"{found}\n"
+            "Pass --temporal-cache-dir pointing directly to the matching namespace, or build one with:\n"
+            f"  cache_optical_flow.py --bank-dir {cluster_dir} --cache-root {root} "
+            f"--window-len {window_len} --stride 1 --splits {splits} --augmentations original hflip"
         )
     return str(matches[0])
 
@@ -957,7 +1151,20 @@ def _cached_temporal_view(
 
 
 def _parse_args() -> argparse.Namespace:
+    # --dataset first: it sets the dataset/temporal defaults used below.
+    configure_dataset(_parse_dataset_arg())
     parser = argparse.ArgumentParser(description="Train ExplainableSaliency model.")
+    parser.add_argument(
+        "--dataset",
+        choices=SUPPORTED_DATASETS,
+        default=DEFAULT_DATASET,
+        help=(
+            "dhf1k: DHF1K train/val and caches. ucfsports: ucfsports/training "
+            "and ucfsports/testing with the ucfsports caches; the DHF1K visual and "
+            "temporal cluster banks are kept (use with --phase finetune --checkpoint "
+            f"<DHF1K checkpoint>). Default: {DEFAULT_DATASET}."
+        ),
+    )
     parser.add_argument(
         "--phase",
         choices=("initial", "finetune", "resume"),
@@ -1067,7 +1274,13 @@ def _parse_args() -> argparse.Namespace:
         help="Temporal top-k; default inherits MODEL_TOP_K.",
     )
     parser.add_argument(
-        "--temporal-expected-clusters", type=int, default=TEMPORAL_EXPECTED_CLUSTERS
+        "--temporal-expected-clusters",
+        type=int,
+        default=TEMPORAL_EXPECTED_CLUSTERS,
+        help=(
+            "Fixed temporal cluster count (default 1034, the DHF1K bank). If set to "
+            "None in code, it is read from the --temporal-cluster-dir manifest."
+        ),
     )
     parser.add_argument(
         "--temporal-loss-weight", type=float, default=TEMPORAL_LOSS_WEIGHTS["temporal"]
@@ -1082,8 +1295,16 @@ def _parse_args() -> argparse.Namespace:
         type=float,
         default=TEMPORAL_LOSS_WEIGHTS["temporal_optical_flow"],
     )
-    parser.add_argument("--temporal-train-split", default="train")
-    parser.add_argument("--temporal-val-split", default="val")
+    parser.add_argument(
+        "--temporal-train-split",
+        default=TEMPORAL_TRAIN_SPLIT,
+        help="Window-cache split label for training windows.",
+    )
+    parser.add_argument(
+        "--temporal-val-split",
+        default=TEMPORAL_VAL_SPLIT,
+        help="Window-cache split label for validation windows (ucfsports: test).",
+    )
     args = parser.parse_args()
     if args.phase in ("finetune", "resume") and not args.checkpoint:
         parser.error(
@@ -1099,6 +1320,16 @@ def _parse_args() -> argparse.Namespace:
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative.")
+    if args.temporal_expected_clusters is None:
+        if args.temporal_concepts:
+            try:
+                args.temporal_expected_clusters = resolve_temporal_expected_clusters(
+                    None, args.temporal_cluster_dir
+                )
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
+        else:
+            args.temporal_expected_clusters = DHF1K_TEMPORAL_EXPECTED_CLUSTERS
     if (
         args.window_len < 1
         or args.temporal_expected_clusters < 1
@@ -2435,6 +2666,22 @@ def main() -> None:
             f"Training phase: {args.phase} | epochs={num_epochs} | "
             f"lr={train_lr:.1e} | weight_decay={train_weight_decay:.1e}"
         )
+    print(
+        f"Dataset: {DATASET} | train={TRAIN_DATASET_DIR} | val={VAL_DATASET_DIR} | "
+        f"temporal_cluster_dir={args.temporal_cluster_dir} | "
+        f"temporal_cache_dir={args.temporal_cache_dir} | "
+        f"temporal_splits={args.temporal_train_split}/{args.temporal_val_split} | "
+        f"temporal_clusters={args.temporal_expected_clusters} | "
+        f"visual_cluster_dir={args.visual_cluster_dir} | "
+        f"backbone_feature_cache={BACKBONE_FEATURE_CACHE_ROOT} | "
+        f"freeze_backbone={FREEZE_BACKBONE} | finetune_lr={FINETUNE_LR:.1e}"
+    )
+    if DATASET != "dhf1k" and args.phase == "initial":
+        print(
+            f"NOTE: --dataset {DATASET} keeps the DHF1K cluster banks and is meant "
+            "for --phase finetune --checkpoint <DHF1K checkpoint>.",
+            flush=True,
+        )
     if loads_checkpoint:
         print(f"Checkpoint: {args.checkpoint}")
     print(f"Run checkpoints will be saved to: {run_ckpt_dir}")
@@ -2508,7 +2755,7 @@ def main() -> None:
     val_dataset = DatasetLoader(
         VAL_DATASET_DIR,
         window_len=args.window_len,
-        stride=32,
+        stride=1,
         random_train_sampling=False,
         return_sample_metadata=USE_CACHED_BACKBONE_FEATURES or args.temporal_concepts,
     )
@@ -2530,17 +2777,19 @@ def main() -> None:
         loader_kwargs["persistent_workers"] = True
         loader_kwargs["prefetch_factor"] = 4
 
-    train_loader = DataLoader(
+    train_loader = make_video_loader(
         train_dataset,
         batch_size=_dataloader_batch_size(),
         shuffle=True,
-        **loader_kwargs,
+        loader_kwargs=loader_kwargs,
+        name="Train",
     )
-    val_loader = DataLoader(
+    val_loader = make_video_loader(
         val_dataset,
         batch_size=_dataloader_batch_size(),
         shuffle=False,
-        **loader_kwargs,
+        loader_kwargs=loader_kwargs,
+        name="Val",
     )
 
     print(
@@ -2795,7 +3044,9 @@ def main() -> None:
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "model_config": dict(model_kwargs),
+            "dataset": DATASET,
             "temporal_data_config": {
+                "dataset": DATASET,
                 "cluster_dir": (
                     args.temporal_cluster_dir if args.temporal_concepts else None
                 ),
