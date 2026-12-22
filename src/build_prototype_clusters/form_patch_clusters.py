@@ -80,7 +80,7 @@ else:
         fit_finch as fit_finch,
     )
 
-dataset_name = "ucfsports"# "dhf1k"
+dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
 
 DEFAULT_SOURCE_DB = Path(
     f"/data/quantization/zaima/videosal_datasets/{dataset_name}/explanation_graphs/prototype_graph_outputs/graph.sqlite"
@@ -105,6 +105,8 @@ DEFAULT_REFERENCE_CHECKPOINT = Path(
 #   dhf1k:     <root>/train/<video>/{images,fixation,maps}
 #   ucfsports: <root>/training/<video>/{images,fixation,maps}
 #              <root>/testing/<video>/{images,fixation,maps}
+#   dada2000:  <root>/train/<video>/{images,fixation,maps}
+#              <root>/test/<video>/{images,fixation,maps}
 SPLIT_DIRS = {
     "dhf1k": {"train": "train", "training": "train"},
     "ucfsports": {
@@ -113,8 +115,21 @@ SPLIT_DIRS = {
         "test": "testing",
         "testing": "testing",
     },
+    "dada2000": {
+        "train": "train",
+        "training": "train",
+        "test": "test",
+        "testing": "test",
+    },
 }
 TRAIN_SPLIT_DIRS = {"train", "training"}
+# Window stride per dataset. It must equal the --stride used by
+# cache_backbone_features.py for this dataset: the stride is part of each cache
+# entry's identity, so another value finds no entries and (with --allow-compute)
+# silently recomputes every window. DHF1K and UCF Sports were cached at stride 1.
+# DADA-2000 has no default: its cache was built with a larger stride, so pass
+# the same value explicitly (e.g. --stride 16).
+DEFAULT_STRIDES = {"dhf1k": 1, "ucfsports": 1, "dada2000": None}
 FRAMES_SUBDIR = "images"
 FIXATION_SUBDIR = "fixation"
 SALIENCY_SUBDIR = "maps"
@@ -1227,14 +1242,21 @@ def parser():
     p.add_argument(
         "--split",
         default="train",
-        help="Cache mode split (training only). 'train' maps to 'training/' for ucfsports.",
+        help=(
+            "Cache mode split (training only). 'train' maps to 'training/' for "
+            "ucfsports and to 'train/' for dhf1k and dada2000."
+        ),
     )
     p.add_argument("--window-len", type=int, default=32)
     p.add_argument(
         "--stride",
         type=int,
-        default=1,
-        help="Training-window stride (1 matches training starts).",
+        default=DEFAULT_STRIDES.get(dataset_name, 1),
+        help=(
+            "Training-window stride; must equal the --stride used by "
+            "cache_backbone_features.py (dhf1k/ucfsports: 1; dada2000: required, "
+            "e.g. 16)."
+        ),
     )
     p.add_argument(
         "--cache-root",
@@ -1388,6 +1410,11 @@ def main(argv=None):
             DEFAULT_CACHE_OUTPUT_DIR
             if args.source_mode == "cache"
             else DEFAULT_OUTPUT_DIR
+        )
+    if args.stride is None:
+        p.error(
+            f"--stride is required for {dataset_name}: pass the same value used for "
+            "cache_backbone_features.py (e.g. --stride 16)."
         )
     if args.cache_read_only:
         args.allow_compute = False

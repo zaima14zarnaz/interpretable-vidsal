@@ -98,10 +98,13 @@ python evaluation.py --stage_map_eval stage4
 python evaluation.py --stage_map_eval stage3
 
 # Experiment 2: is the gate causal? All of these score the final map.
-python evaluation.py --gate_ablation uniform                    # no spatial gating at stage 4
-python evaluation.py --gate_ablation shuffle                    # same gate values, layout scrambled
-python evaluation.py --gate_ablation visual
-python evaluation.py --gate_ablation temporal
-python evaluation.py --gate_ablation position
-python evaluation.py --gate_ablation visual,temporal            # position prior only
+# Ablations on the impact shuffling or uniforming the prototype derived saliency scores
 python evaluation.py --gate_ablation uniform --ablation_stages stage3,stage4
+python evaluation.py --gate_ablation shuffle --ablation_stages stage3,stage4
+# Ablations on the contribution of the three concept banks
+python evaluation.py --gate_ablation visual --ablation_stages stage3,stage4
+python evaluation.py --gate_ablation temporal --ablation_stages stage3,stage4
+python evaluation.py --gate_ablation position --ablation_stages stage3,stage4
+# Ablations on the contribution of unary and contextual prototype saliency
+python evaluation.py --gate_ablation contextual_saliency --ablation_stages stage3,stage4
+python evaluation.py --gate_ablation unary_saliency --ablation_stages stage3,stage4

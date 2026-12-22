@@ -8,6 +8,10 @@ Example:
 
 Set dataset_name below. For ucfsports, --splits train test read training/ and
 testing/ under the dataset root; the stored split labels stay train/test.
+For dada2000, --splits train test read train/ and test/. Its training windows are
+cached on a sparser start grid than every frame; give each split its own stride
+so it matches the trainer, e.g. --split-stride train=16 --split-stride test=32
+(train.py --train-start-stride 16; validation windows use stride 32).
 
 --gpu N selects CUDA Farneback for a Farneback bank, or CUDA for a RAFT bank.
 CUDA Farneback requires CUDA-enabled OpenCV; there is no CPU fallback.
@@ -59,18 +63,20 @@ import uuid
 import cv2
 import numpy as np
 
-dataset_name = "ucfsports"  # "dhf1k"
+dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
 
 DEFAULT_DATASET_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
 # Split LABEL -> on-disk split folder, per dataset:
 #   dhf1k:     <root>/{train,val,test}/<video>/images
 #   ucfsports: <root>/{training,testing}/<video>/{images,fixation,maps}
+#   dada2000:  <root>/{train,test}/<video>/{images,fixation,maps}
 # Labels stay "train"/"val"/"test" everywhere they are stored (window index,
 # frozen-bank lookups, form_temporal_clusters.py --from-window-cache); only
 # folder paths change.
 SPLIT_DIRS = {
     "dhf1k": {"train": "train", "val": "val", "test": "test"},
     "ucfsports": {"train": "training", "test": "testing"},
+    "dada2000": {"train": "train", "test": "test"},
 }
 if dataset_name not in SPLIT_DIRS:
     raise SystemExit(
@@ -83,7 +89,17 @@ FRAMES_SUBDIR = "images"
 REQUIRED_SUBDIRS = {
     "dhf1k": (FRAMES_SUBDIR,),
     "ucfsports": (FRAMES_SUBDIR, "fixation", "maps"),
+    "dada2000": (FRAMES_SUBDIR, "fixation", "maps"),
 }[dataset_name]
+
+
+def is_frame_file(path, suffixes):
+    """A frame image, excluding Windows copy duplicates ("0001 - 副本.png").
+
+    Must list the same frames as pre_process.dataloader.DatasetLoader, or window
+    starts and frame names would disagree with the trainer.
+    """
+    return path.is_file() and path.suffix.lower() in suffixes and "副本" not in path.name
 
 
 def split_folder(split):
@@ -1292,7 +1308,7 @@ def source_windows(options, bank, core):
                     (
                         p
                         for p in folder.iterdir()
-                        if p.is_file() and p.suffix.lower() in core.IMAGE_SUFFIXES
+                        if is_frame_file(p, core.IMAGE_SUFFIXES)
                     ),
                     key=lambda p: core.natural_key(p.name),
                 )
@@ -1311,7 +1327,7 @@ def source_windows(options, bank, core):
                     (
                         p
                         for p in folder.iterdir()
-                        if p.is_file() and p.suffix.lower() in core.IMAGE_SUFFIXES
+                        if is_frame_file(p, core.IMAGE_SUFFIXES)
                     ),
                     key=lambda p: core.natural_key(p.name),
                 )

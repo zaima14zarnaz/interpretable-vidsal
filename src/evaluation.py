@@ -53,8 +53,41 @@ combined with --stage_map_eval other than final; it can be combined with
                remove those sources and renormalise the source weights over
                the rest (the model's own ablated_sources mechanism, applied to
                the selected stages only)
+    score terms of the concept-token logit z = (unary + lambda*context)/tau + log a,
+    alone or as a comma list (model.ablate_score_terms; needs the updated model.py):
+        unary_saliency       the unary score is zeroed
+        contextual_saliency  lambda = 0 (the contextual score is zeroed)
+        activation           the log a term is zeroed (the activation still
+                             enters the tokens and the context weights)
+    They act on the visual and temporal score heads of the --ablation_stages
+    blocks; the position prior and the source weights are unchanged. The
+    contextual score exists only at stages 3 and 4 (stages 1 and 2 score tokens
+    with the unary head alone), so with --ablation_stages all it is zeroed
+    where it exists.
+
+    Score terms and gate sources can be combined, e.g.
+    unary_saliency,contextual_saliency,position. A removed source's input to the
+    source-weight MLP is zeroed as well (--ablated_source_summaries zeroed, the
+    default), so it cannot steer the split between the remaining sources; use
+    kept to reproduce source ablations run before 22 December 2026.
+
+--ablation_table runs the whole score-ablation table, every row at all gated
+stages, and writes ablation_table.{json,md} with changes against row 1:
+     1 nothing removed                 7 contextual + activation
+     2 contextual score (lambda = 0)   8 unary + contextual + activation
+     3 unary score                     9 unary + contextual + position
+     4 unary + contextual             10 unary + contextual + activation + position
+     5 activation term (log a)        11 uniform gate (no spatial information)
+     6 unary + activation
+    python evaluation.py --dataset ucfsports --checkpoint best.pth --ablation_table
+    The softmax runs over all of a frame's tokens, so zeroing a term is the same
+    as replacing it with one constant for the whole frame. With the bounded
+    stage 3, the bound is applied after the ablation (as for source removal).
 
     python evaluation.py --gate_ablation uniform
+    python evaluation.py --gate_ablation contextual_saliency --ablation_stages all
+    python evaluation.py --gate_ablation unary_saliency --ablation_stages all
+    python evaluation.py --gate_ablation unary_saliency,contextual_saliency,activation --ablation_stages all
     python evaluation.py --gate_ablation visual --ablation_stages stage4
     python evaluation.py --gate_ablation uniform --ablation_stages stage3,stage4
 
@@ -79,6 +112,7 @@ cache). Any other missing cache entry is still an error.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 from contextlib import contextmanager
@@ -187,6 +221,27 @@ CHECKPOINT_DECODER_KEYS = {
     "stage3_refine_max_factor": None,
 }
 GATE_INTERVENTIONS = ("none", "uniform", "shuffle")
+# Score-term ablations of the concept-token logit z = (unary + lambda*context)/tau + log a:
+# --gate_ablation name -> term of model.ablate_score_terms. Combine with commas.
+SCORE_ABLATIONS = {
+    "unary_saliency": "unary",
+    "contextual_saliency": "context",
+    "activation": "activation",
+}
+
+
+def _score_part(ablation: Tuple[str, ...]) -> Tuple[str, ...]:
+    """Score-term names in a --gate_ablation value (unary_saliency, ...)."""
+    return tuple(name for name in ablation if name in SCORE_ABLATIONS)
+
+
+def _source_part(ablation: Tuple[str, ...]) -> Tuple[str, ...]:
+    """Gate-source names in a --gate_ablation value (visual, temporal, position)."""
+    return tuple(name for name in ablation if name in GATE_SOURCES)
+
+
+def _is_score_ablation(ablation: Tuple[str, ...]) -> bool:
+    return bool(_score_part(ablation))
 STAGE3_ABLATION_POINTS = ("before_bound", "after_bound")
 
 
@@ -397,29 +452,41 @@ def evaluate_stage_map(model, stage: str) -> Iterator[None]:
 
 
 def _parse_gate_ablation(value: str) -> Tuple[str, ...]:
-    """'none' | 'uniform' | 'shuffle' | comma list of gate sources."""
+    """'none' | 'uniform' | 'shuffle' | comma list of score terms | comma list of gate sources."""
     value = value.strip().lower()
     if value in GATE_INTERVENTIONS:
         return (value,)
     names = tuple(dict.fromkeys(v.strip() for v in value.split(",") if v.strip()))
-    unknown = set(names) - set(GATE_SOURCES)
+    unknown = set(names) - set(SCORE_ABLATIONS) - set(GATE_SOURCES)
     if not names or unknown:
         raise argparse.ArgumentTypeError(
-            f"--gate_ablation must be one of {GATE_INTERVENTIONS} or a comma list "
-            f"of {GATE_SOURCES}; got {value!r}"
+            f"--gate_ablation must be one of {GATE_INTERVENTIONS} (alone), or a comma "
+            f"list of score terms {tuple(SCORE_ABLATIONS)} and/or gate sources "
+            f"{GATE_SOURCES}; got {value!r}"
         )
-    if set(names) == set(GATE_SOURCES):
+    # Fixed order: score terms, then sources.
+    names = tuple(n for n in SCORE_ABLATIONS if n in names) + tuple(
+        n for n in GATE_SOURCES if n in names
+    )
+    if set(_source_part(names)) == set(GATE_SOURCES):
         raise argparse.ArgumentTypeError(
             "Removing all three sources leaves no gate; use --gate_ablation uniform."
         )
     return names
 
 
+ALL_GATED_STAGES = ("stage1", "stage2", "stage3", "stage4")
+
+
 def _parse_stages(value: str) -> Tuple[str, ...]:
+    """Comma list of stage1..stage4, or "all" for every gated stage."""
+    if value.strip().lower() == "all":
+        return ALL_GATED_STAGES
     stages = tuple(dict.fromkeys(v.strip() for v in value.split(",") if v.strip()))
-    if not stages or set(stages) - {"stage3", "stage4"}:
+    if not stages or set(stages) - set(ALL_GATED_STAGES):
         raise argparse.ArgumentTypeError(
-            f"--ablation_stages takes stage3, stage4 or stage3,stage4; got {value!r}"
+            f"--ablation_stages takes a comma list of {', '.join(ALL_GATED_STAGES)}, "
+            f"or all; got {value!r}"
         )
     return stages
 
@@ -529,9 +596,10 @@ def _record_check(check: Dict[str, Any], before: Dict[str, Any], after: Dict[str
             float((flat0.sort(-1).values - flat1.sort(-1).values).abs().max()),
         )
         check["cells_moved"] += float((flat0 != flat1).float().mean())
-    else:
+    elif _source_part(ablation):
+        # Score-term evidence is recorded by the model where each term is zeroed.
         weights = after["source_weights"].detach().float()  # [B, T, 3, H, W]
-        for name in ablation:
+        for name in _source_part(ablation):
             index = GATE_SOURCES.index(name)
             check["max_removed_source_weight"] = max(
                 check["max_removed_source_weight"], float(weights[:, :, index].max())
@@ -551,6 +619,23 @@ def _finish_checks(ablation: Tuple[str, ...]) -> None:
         for key in ("gate_std_before", "gate_std_after", "cells_moved"):
             check[key] /= calls
         problems = []
+        term_notes = []
+        if _is_score_ablation(ablation):
+            stats = check.get("term_stats") or {}
+            check["zeroed_term_abs_mean"] = {}
+            for name in _score_part(ablation):
+                term = SCORE_ABLATIONS[name]
+                if term == "context" and check.get("priority_mode") != "pairwise":
+                    continue  # no contextual score at this stage
+                total, count = stats.get(term, (0.0, 0))
+                if count == 0:
+                    problems.append(f"the {term} term was never computed, so never zeroed")
+                    continue
+                mean = total / count
+                check["zeroed_term_abs_mean"][term] = mean
+                label = {"unary": "|unary|", "context": "|lambda*context|",
+                         "activation": "|log a|"}[term]
+                term_notes.append(f"{label} {mean:.4f} ({count} calls)")
         if ablation[0] == "uniform" and check["max_abs_gate_minus_1"] > 1e-5:
             problems.append("gate is not 1 everywhere")
         if ablation[0] == "shuffle":
@@ -558,13 +643,18 @@ def _finish_checks(ablation: Tuple[str, ...]) -> None:
                 problems.append("shuffled gate does not hold the same values")
             if check["cells_moved"] < 0.5:
                 problems.append("fewer than half the cells moved")
-        if ablation[0] not in GATE_INTERVENTIONS and check["max_removed_source_weight"] > 1e-6:
+        if _source_part(ablation) and check["max_removed_source_weight"] > 1e-6:
             problems.append("a removed source still has weight")
         check["ok"] = not problems
         check["problems"] = problems
         status = "OK" if not problems else "FAILED: " + "; ".join(problems)
         if check.get("bounded_calls"):
             status += f" | bounded stage, intervened {check['ablation_point']}"
+        if term_notes:
+            status += (
+                " | zeroed, mean before zeroing: " + ", ".join(term_notes)
+                + f" | lambda={check['pairwise_strength']}"
+            )
         print(
             f"  Gate ablation check {stage}: {status} | calls={calls} | "
             f"gate std {check['gate_std_before']:.4f} -> {check['gate_std_after']:.4f} | "
@@ -574,14 +664,52 @@ def _finish_checks(ablation: Tuple[str, ...]) -> None:
             raise RuntimeError(f"Gate ablation at {stage} failed its check: {problems}")
 
 
+def _enable_score_terms(block, ablation: Tuple[str, ...], check: Dict[str, Any],
+                        stage: str) -> List[Any]:
+    """Zero score terms of a gated block's concept-token logits (model.ablate_score_terms
+    mechanism, applied to one block). Returns the undo callables.
+
+    z = (unary + lambda * context) / tau + log a at the pairwise stages (3, 4) and
+    z = unary / tau + log a at the unary_mask stages (1, 2), so the contextual
+    score exists only at stages 3 and 4. The model records mean |term| before
+    zeroing in block.ablated_score_term_stats; gate_ablation copies it into check."""
+    if not hasattr(block, "ablated_score_terms"):
+        raise RuntimeError(
+            "This model.py has no score-term ablation (DecoderBlock.ablated_score_terms); "
+            "use the updated model.py."
+        )
+    priority_mode = getattr(block, "priority_mode", None)
+    if priority_mode not in ("pairwise", "unary_mask"):
+        raise ValueError(f"The {stage} block has no concept scores ({priority_mode!r}).")
+    lam = float(block.pairwise_strength.detach()) if priority_mode == "pairwise" else None
+    check.update(
+        pairwise_strength=None if lam is None else round(lam, 6),
+        priority_mode=priority_mode,
+    )
+    previous = block.ablated_score_terms
+    block.ablated_score_terms = tuple(SCORE_ABLATIONS[name] for name in _score_part(ablation))
+    block.ablated_score_term_stats = {}
+
+    def undo(b=block, v=previous, c=check):
+        c["term_stats"] = {k: tuple(v2) for k, v2 in b.ablated_score_term_stats.items()}
+        b.ablated_score_terms = v
+
+    return [undo]
+
+
 @contextmanager
 def gate_ablation(
     model,
     ablation: Tuple[str, ...],
     stages: Tuple[str, ...],
     stage3_point: str = "before_bound",
+    zero_source_summaries: bool = True,
 ) -> Iterator[None]:
     """Intervene on the gate of the given decoder stages for the duration.
+
+    Score terms and sources can be combined (e.g. unary_saliency,position). With
+    zero_source_summaries, a removed source's input to the source-weight MLP is
+    zeroed too, so it cannot steer the split between the remaining sources.
 
     Every call of the stages' _source_weighted_priority is wrapped so that the
     change can be verified afterwards (GATE_ABLATION_CHECK, printed and saved).
@@ -595,6 +723,15 @@ def gate_ablation(
         return
     blocks = _gated_blocks(model, stages)
     intervene = ablation[0] in ("uniform", "shuffle")
+    score_ablation = _is_score_ablation(ablation)
+    source_names = _source_part(ablation)
+    if _score_part(ablation) == ("contextual_saliency",) and not any(
+        getattr(block, "priority_mode", None) == "pairwise" for block in blocks.values()
+    ):
+        raise ValueError(
+            "--gate_ablation contextual_saliency needs stage3 or stage4: only those "
+            "stages have a contextual score."
+        )
     generator = torch.Generator().manual_seed(SEED)
     restore = []
     try:
@@ -608,10 +745,28 @@ def gate_ablation(
                 "bounded_calls": 0,
                 "ablation_point": None,
             }
-            if not intervene:
+            if score_ablation:
+                restore.extend(_enable_score_terms(block, ablation, check, stage))
+            if source_names:
                 previous = block.ablated_sources
-                block.ablated_sources = tuple(ablation)
-                restore.append(lambda b=block, v=previous: setattr(b, "ablated_sources", v))
+                previous_zero = getattr(block, "zero_ablated_source_summaries", None)
+                if previous_zero is None and zero_source_summaries:
+                    raise RuntimeError(
+                        "This model.py cannot zero a removed source's MLP input "
+                        "(DecoderBlock.zero_ablated_source_summaries); use the updated "
+                        "model.py or --ablated_source_summaries kept."
+                    )
+                block.ablated_sources = source_names
+                if previous_zero is not None:
+                    block.zero_ablated_source_summaries = bool(zero_source_summaries)
+                check["ablated_source_summaries"] = "zeroed" if zero_source_summaries else "kept"
+
+                def undo_sources(b=block, v=previous, z=previous_zero):
+                    b.ablated_sources = v
+                    if z is not None:
+                        b.zero_ablated_source_summaries = z
+
+                restore.append(undo_sources)
             original = block._source_weighted_priority  # bound class method
 
             def wrapped(*args, _original=original, _check=check, **kwargs):
@@ -894,9 +1049,12 @@ def evaluate_checkpoint(
     pad_flow_backend: str = "auto",
     stage3_ablation_point: str = "before_bound",
     coarse_map_eval: str = "none",
+    ablated_source_summaries: str = "zeroed",
 ) -> Dict[str, Any]:
     if stage_map_eval not in STAGE_MAP_CHOICES:
         raise ValueError(f"stage_map_eval must be one of {STAGE_MAP_CHOICES}")
+    if ablated_source_summaries not in ("zeroed", "kept"):
+        raise ValueError("ablated_source_summaries must be 'zeroed' or 'kept'")
     if coarse_map_eval not in COARSE_MAP_CHOICES:
         raise ValueError(f"coarse_map_eval must be one of {COARSE_MAP_CHOICES}")
     if coarse_map_eval != "none" and stage_map_eval != "final":
@@ -916,6 +1074,8 @@ def evaluate_checkpoint(
         and "stage3" in ablation_stages
     ):
         run_name += f"__stage3-{stage3_ablation_point}"
+    if _source_part(ablation) and ablated_source_summaries == "kept":
+        run_name += "__summaries-kept"
     if pad_start:
         run_name += "__padstart"
     output_dir = (
@@ -1032,10 +1192,22 @@ def evaluate_checkpoint(
             f"Gaussian blur sigma={STAGE_MAP_BLUR_SIGMA:g} x width, min-max)"
         )
     if ablation != ("none",):
-        what = (
-            f"{ablation[0]} gate" if ablation[0] in GATE_INTERVENTIONS
-            else f"sources removed: {', '.join(ablation)}"
-        )
+        if ablation[0] in GATE_INTERVENTIONS:
+            what = f"{ablation[0]} gate"
+        else:
+            parts = []
+            if _score_part(ablation):
+                parts.append("score terms zeroed: " + ", ".join(
+                    {"unary": "unary score", "context": "contextual score (lambda = 0)",
+                     "activation": "activation term (log a)"}[SCORE_ABLATIONS[name]]
+                    for name in _score_part(ablation)
+                ))
+            if _source_part(ablation):
+                parts.append(
+                    f"sources removed: {', '.join(_source_part(ablation))} "
+                    f"(their source-weight MLP input {ablated_source_summaries})"
+                )
+            what = "; ".join(parts)
         print(f"Gate ablation at {', '.join(ablation_stages)}: {what}")
 
     val_loader, val_dataset = build_val_loader(pad_start=pad_start)
@@ -1056,7 +1228,8 @@ def evaluate_checkpoint(
     train_cfg.MAP_SAVE_INTERVAL = MAP_SAVE_INTERVAL
     try:
         with gate_ablation(
-            model, ablation, ablation_stages, stage3_point=stage3_ablation_point
+            model, ablation, ablation_stages, stage3_point=stage3_ablation_point,
+            zero_source_summaries=(ablated_source_summaries == "zeroed"),
         ), evaluate_stage_map(
             model, stage_map_eval
         ), evaluate_coarse_map(
@@ -1096,6 +1269,9 @@ def evaluate_checkpoint(
         "stage_map_eval": stage_map_eval,
         "coarse_map_eval": coarse_map_eval,
         "gate_ablation": list(ablation),
+        "ablated_source_summaries": (
+            ablated_source_summaries if _source_part(ablation) else None
+        ),
         "ablation_stages": list(ablation_stages) if ablation != ("none",) else [],
         "stage3_refine_max_factor_applied": model.stage3_refine_max_factor,
         "stage3_ablation_point": (
@@ -1105,7 +1281,7 @@ def evaluate_checkpoint(
             and ablation[0] in ("uniform", "shuffle")
             else None
         ),
-        "gate_ablation_check": GATE_ABLATION_CHECK or None,
+        "gate_ablation_check": copy.deepcopy(GATE_ABLATION_CHECK) or None,
         "source_map_check": dict(SOURCE_MAP_CHECK) or None,
         "stage_map_postprocess": (
             None if stage_map_eval == "final" and coarse_map_eval == "none" else {
@@ -1146,6 +1322,120 @@ def evaluate_checkpoint(
     print(f"  Saved results: {results_path}")
 
     return results
+
+
+# --ablation_table rows: (label, --gate_ablation value). Every row runs at all gated
+# stages; the contextual score is zeroed only where it exists (stages 3, 4).
+U, C, A = "unary_saliency", "contextual_saliency", "activation"
+ABLATION_TABLE: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Nothing removed", ("none",)),
+    ("Contextual score (lambda = 0)", (C,)),
+    ("Unary score", (U,)),
+    ("Unary + contextual scores", (U, C)),
+    ("Activation term (log a)", (A,)),
+    ("Unary + activation", (U, A)),
+    ("Contextual + activation", (C, A)),
+    ("Unary + contextual + activation", (U, C, A)),
+    ("Unary + contextual + position", (U, C, "position")),
+    ("Unary + contextual + activation + position", (U, C, A, "position")),
+    ("Uniform gate (no spatial information)", ("uniform",)),
+)
+TABLE_METRICS = ("CC", "SIM", "AUC", "NSS")
+
+
+def run_ablation_table(args: argparse.Namespace) -> Dict[str, Any]:
+    """Run every ABLATION_TABLE row on one checkpoint and write the table."""
+    if args.stage_map_eval in SOURCE_MAPS:
+        raise ValueError("--ablation_table cannot be combined with --stage_map_eval M_*.")
+    if args.coarse_map_eval != "none":
+        raise ValueError("--ablation_table cannot be combined with --coarse_map_eval.")
+    if args.gate_ablation != ("none",):
+        raise ValueError("--ablation_table sets the ablations itself; drop --gate_ablation.")
+    import gc
+
+    rows = []
+    for index, (label, ablation) in enumerate(ABLATION_TABLE, start=1):
+        print(f"\n===== Ablation table row {index}/{len(ABLATION_TABLE)}: {label} =====")
+        results = evaluate_checkpoint(
+            args.checkpoint,
+            bank_source_arg=args.bank_source,
+            stage_map_eval=args.stage_map_eval,
+            ablation=ablation,
+            ablation_stages=ALL_GATED_STAGES,
+            stage3_refine_override=args.stage3_refine_max_factor,
+            pad_start=args.pad_start,
+            pad_flow_backend=args.pad_flow_backend,
+            stage3_ablation_point=args.stage3_ablation_point,
+            ablated_source_summaries=args.ablated_source_summaries,
+        )
+        metrics = results.get("metrics") or {}
+        rows.append({
+            "row": index,
+            "label": label,
+            "gate_ablation": list(ablation),
+            "metrics": {name: metrics.get(name) for name in TABLE_METRICS},
+            "num_windows": results.get("num_windows"),
+            "gate_ablation_check": results.get("gate_ablation_check"),
+        })
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    reference = rows[0]["metrics"]
+    for row in rows:
+        row["change_vs_row1_percent"] = {
+            name: (
+                None if row["metrics"][name] is None or not reference.get(name)
+                else 100.0 * (row["metrics"][name] / reference[name] - 1.0)
+            )
+            for name in TABLE_METRICS
+        }
+
+    name = "ablation_table" + ("" if args.stage_map_eval == "final" else f"__{args.stage_map_eval}")
+    name += "__padstart" if args.pad_start else ""
+    out_dir = os.path.join(OUTPUT_DIR, name)
+    os.makedirs(out_dir, exist_ok=True)
+    table = {
+        "checkpoint": str(Path(args.checkpoint).resolve()),
+        "dataset": DATASET,
+        "scored_map": args.stage_map_eval,
+        "ablation_stages": list(ALL_GATED_STAGES),
+        "ablated_source_summaries": args.ablated_source_summaries,
+        "pad_start": args.pad_start,
+        "rows": rows,
+        "evaluated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(os.path.join(out_dir, "ablation_table.json"), "w", encoding="utf-8") as f:
+        json.dump(table, f, indent=2)
+
+    def fmt(value, pct=False):
+        if value is None:
+            return "—"
+        return f"{value:+.1f}%" if pct else f"{value:.4f}"
+
+    header = "| Row | Removed | " + " | ".join(TABLE_METRICS) + " | " + " | ".join(
+        f"{m} change" for m in TABLE_METRICS) + " |"
+    lines = [
+        f"Ablation table: {DATASET}, {args.stage_map_eval} map, all gated stages, "
+        f"{rows[0]['num_windows']} windows{', padded start' if args.pad_start else ''}.",
+        "Changes are relative to row 1.",
+        "",
+        header,
+        "|" + "---|" * (2 + 2 * len(TABLE_METRICS)),
+    ]
+    for row in rows:
+        values = [fmt(row["metrics"][m]) for m in TABLE_METRICS]
+        changes = [
+            "—" if row["row"] == 1 else fmt(row["change_vs_row1_percent"][m], pct=True)
+            for m in TABLE_METRICS
+        ]
+        lines.append(f"| {row['row']} | {row['label']} | " + " | ".join(values + changes) + " |")
+    markdown = "\n".join(lines) + "\n"
+    with open(os.path.join(out_dir, "ablation_table.md"), "w", encoding="utf-8") as f:
+        f.write(markdown)
+    print("\n" + markdown)
+    print(f"Saved: {out_dir}/ablation_table.json and ablation_table.md")
+    return table
 
 
 def parse_args() -> argparse.Namespace:
@@ -1194,14 +1484,32 @@ def parse_args() -> argparse.Namespace:
         "--gate_ablation",
         type=_parse_gate_ablation,
         default=("none",),
-        help="Gate intervention: none, uniform, shuffle, or a comma list of "
+        help="Gate intervention: none, uniform, shuffle; a comma list of score terms "
+             "to zero (unary_saliency, contextual_saliency = lambda 0, activation = "
+             "log a), e.g. unary_saliency,contextual_saliency; or a comma list of "
              "sources to remove (visual, temporal, position). Default: none.",
+    )
+    parser.add_argument(
+        "--ablated_source_summaries",
+        choices=("zeroed", "kept"),
+        default="zeroed",
+        help="When a gate source is removed: zero its input to the source-weight MLP "
+             "too (zeroed, default; a complete removal), or keep it (kept; the "
+             "behaviour of runs before 22 Dec 2026, where only its weight is masked).",
+    )
+    parser.add_argument(
+        "--ablation_table",
+        action="store_true",
+        help="Run the whole score-ablation table (7 rows, all gated stages) and "
+             "write ablation_table.json / .md. Combine with --dataset, --checkpoint, "
+             "--pad-start or --stage_map_eval stage3|stage4 as usual.",
     )
     parser.add_argument(
         "--ablation_stages",
         type=_parse_stages,
         default=("stage4",),
-        help="Decoder stages the ablation applies to (default: stage4).",
+        help="Decoder stages the ablation applies to: a comma list of stage1..stage4, "
+             "or all (default: stage4). contextual_saliency takes stage3 / stage4 only.",
     )
     parser.add_argument(
         "--pad-start",
@@ -1242,6 +1550,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     configure_dataset(args.dataset, args.bank_source or train_cfg.DEFAULT_BANK_SOURCE)
+    if args.ablation_table:
+        run_ablation_table(args)
+        return
     evaluate_checkpoint(
         args.checkpoint,
         bank_source_arg=args.bank_source,
@@ -1253,6 +1564,7 @@ def main() -> None:
         pad_flow_backend=args.pad_flow_backend,
         stage3_ablation_point=args.stage3_ablation_point,
         coarse_map_eval=args.coarse_map_eval,
+        ablated_source_summaries=args.ablated_source_summaries,
     )
 
 

@@ -36,7 +36,9 @@ the three sources, using only activation-weighted prototype summaries (never
 backbone features). Gate = sum_s weight_s * map_s, normalised to mean 1, so every
 patch's gate splits exactly into source shares and then into prototype shares.
 The position source can be dropped at random in training, and any source can be
-removed at test time with ablate_gate_sources(model, names).
+removed at test time with ablate_gate_sources(model, names). Terms of the
+concept-token logit z = (unary + lambda * context) / tau + log a can be zeroed at
+test time with ablate_score_terms(model, terms, stages).
 By default the position prior starts from the dataset centre bias
 (position_prior_init="center_bias": mean DHF1K training saliency on the stage-4
 grid, computed once and cached; see compute_center_bias_prior).
@@ -3811,6 +3813,14 @@ class DecoderBlock(nn.Module):
         self.position_source_dropout = float(position_source_dropout)
         self.enable_position_source = bool(enable_position_source) and self.source_weighted_gate
         self.ablated_sources: Tuple[str, ...] = ()
+        # Test-time score-term ablation (see ablate_score_terms); empty = off.
+        self.ablated_score_terms: Tuple[str, ...] = ()
+        # While terms are ablated: term -> [sum of mean |term| before zeroing, calls].
+        # Test-time: also zero the source-weight MLP input of ablated sources, so a
+        # removed source cannot steer the split between the others. Off = earlier
+        # behaviour (only the removed source's weight is masked).
+        self.zero_ablated_source_summaries: bool = False
+        self.ablated_score_term_stats: Dict[str, List[float]] = {}
         # Set on the stage-3 block by the decoder (bounded refinement of stage 4).
         self.refine_max_factor: Optional[float] = None
         if self.enable_position_source:
@@ -4369,10 +4379,13 @@ class DecoderBlock(nn.Module):
         zeros_map = torch.zeros(B, T, H, W, device=device, dtype=torch.float32)
         summaries: List[torch.Tensor] = []
         maps: List[torch.Tensor] = []
+        zero_ablated = self.zero_ablated_source_summaries
         for name in names[:2]:
             if name in proto_sources:
                 summaries.append(
-                    self._source_summary(proto_sources[name]).to(weight_dtype)
+                    zeros_embed
+                    if zero_ablated and name in self.ablated_sources
+                    else self._source_summary(proto_sources[name]).to(weight_dtype)
                 )
                 maps.append(per[name]["patch_priority_distribution"].float())
             else:
@@ -4386,7 +4399,9 @@ class DecoderBlock(nn.Module):
                 1e-06
             )
             summaries.append(
-                self.position_summary_proj(
+                zeros_embed
+                if zero_ablated and "position" in self.ablated_sources
+                else self.position_summary_proj(
                     standardized.view(1, 1, H, W, 1).to(weight_dtype)
                 ).expand(B, T, H, W, -1)
             )
@@ -4462,6 +4477,13 @@ class DecoderBlock(nn.Module):
             result = _bound_gate_to_reference(result, reference_gate, self.refine_max_factor)
         return result, {"activations": torch.cat(activations, dim=2)}
 
+    def _note_ablated_term(self, name: str, value: torch.Tensor) -> None:
+        """Record the mean |value| of a term about to be zeroed (evaluation evidence)."""
+        entry = self.ablated_score_term_stats.setdefault(name, [0.0, 0])
+        if value.numel():
+            entry[0] += float(value.detach().float().abs().mean())
+        entry[1] += 1
+
     def _prioritize_concept_patch_activations(
         self,
         modality_outs: List[Dict[str, torch.Tensor]],
@@ -4510,7 +4532,11 @@ class DecoderBlock(nn.Module):
         unary_head = (
             self.unary_priority_mlp if source is None else self.source_unary_mlps[source]
         )
+        ablated = self.ablated_score_terms
         unary = unary_head(tokens).squeeze(-1)
+        if "unary" in ablated:
+            self._note_ablated_term("unary", unary)
+            unary = torch.zeros_like(unary)
         if self.priority_mode == "unary_mask":
             scores = unary
             context = None
@@ -4519,10 +4545,17 @@ class DecoderBlock(nn.Module):
             context, factorized_stats = self._factorized_pairwise_context(
                 tokens, activations, candidate_valid, x_coords, y_coords, source=source
             )
+            if "context" in ablated:
+                self._note_ablated_term("context", self.pairwise_strength * context)
+                context = torch.zeros_like(context)
             scores = unary + self.pairwise_strength * context
-        priority_logits = scores / self.priority_temperature + torch.log(
-            activations.clamp_min(0.0) + _PRIORITY_EPS
-        )
+        log_activation = torch.log(activations.clamp_min(0.0) + _PRIORITY_EPS)
+        if "activation" in ablated:
+            self._note_ablated_term(
+                "activation", log_activation.masked_select(candidate_valid.bool())
+            )
+            log_activation = torch.zeros_like(log_activation)
+        priority_logits = scores / self.priority_temperature + log_activation
         concept_priorities_flat = _masked_softmax(
             priority_logits, candidate_valid, dim=-1
         )
@@ -5337,3 +5370,43 @@ def ablate_gate_sources(model, sources) -> Iterator[None]:
     finally:
         for block, value in zip(blocks, previous):
             block.ablated_sources = value
+
+# Terms of a concept token's priority logit,
+#   z = (unary + lambda * context) / tau + log a,
+# that ablate_score_terms can remove. "context" exists only at pairwise stages.
+SCORE_TERMS = ("unary", "context", "activation")
+
+
+@contextmanager
+def ablate_score_terms(model, terms, stages=None) -> Iterator[None]:
+    """Temporarily zero terms of the concept-token priority logits.
+
+    terms: any of "unary", "context" (lambda * context, so lambda = 0) and
+    "activation" (log a). stages: decoder stage names (default: every gated
+    stage). A zeroed term is the same as one constant for the whole frame,
+    because the priority softmax runs over all of a frame's tokens. The
+    activation still enters the tokens and the context weights; only the
+    log a term is removed. Adds no parameters; nothing changes outside the block.
+    """
+    names = tuple(dict.fromkeys(terms))
+    unknown = set(names) - set(SCORE_TERMS)
+    if unknown:
+        raise ValueError(f"Unknown score terms: {sorted(unknown)}")
+    decoder = _unwrap_model(model).saliency_prediction
+    selected = [
+        block
+        for stage, block in decoder.fusion_blocks.items()
+        if (stages is None or stage in stages)
+        and block.priority_mode in ("pairwise", "unary_mask")
+    ]
+    if not selected:
+        raise ValueError("No gated decoder block among the selected stages.")
+    previous = [block.ablated_score_terms for block in selected]
+    try:
+        for block in selected:
+            block.ablated_score_terms = names
+            block.ablated_score_term_stats = {}
+        yield
+    finally:
+        for block, value in zip(selected, previous):
+            block.ablated_score_terms = value

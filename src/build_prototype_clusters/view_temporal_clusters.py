@@ -4,6 +4,10 @@
   python view_temporal_clusters.py --cluster-dir /path/to/temporal_bank
   python view_temporal_clusters.py --prototype 12 --columns 3 --no-browser
   python view_temporal_clusters.py --fps 30 --clip-frames 16
+  python view_temporal_clusters.py --dataset dada2000
+
+Set dataset_name below (or pass --dataset) to choose which dataset's bank opens
+by default (dhf1k, ucfsports or dada2000); --cluster-dir overrides it.
 
 Dependencies: numpy, opencv-python[-headless], Pillow, and system FFmpeg with
 H.264 encoding. Torch is needed only to read legacy v1 .pt flow caches.
@@ -80,9 +84,19 @@ import cv2
 import numpy as np
 from PIL import Image
 
-DEFAULT_CLUSTER_DIR = Path(
-    "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters_flow_only_v2"
-)
+dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
+
+DATASETS_BASE = Path("/data/quantization/zaima/videosal_datasets")
+# Default temporal bank per dataset. DADA-2000's bank is written to
+# concept_clusters/temporal_clusters, the path train.py --bank-source dataset reads.
+CLUSTER_DIRS = {
+    "dhf1k": DATASETS_BASE / "dhf1k/concept_clusters/temporal_clusters_flow_only_v2",
+    "ucfsports": DATASETS_BASE / "ucfsports/concept_clusters/temporal_clusters_flow_only_v2",
+    "dada2000": DATASETS_BASE / "dada2000/concept_clusters/temporal_clusters",
+}
+if dataset_name not in CLUSTER_DIRS:
+    raise SystemExit(f"Unknown dataset_name {dataset_name!r}; expected one of {sorted(CLUSTER_DIRS)}")
+DEFAULT_CLUSTER_DIR = CLUSTER_DIRS[dataset_name]
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 FORMATS = {
     "fixed_stage4_temporal_clusters_v1",
@@ -605,11 +619,15 @@ class PatchClipStore:
             raise ValueError(
                 "Descriptor endpoint frames must be in the same source directory."
             )
+        # Skip Windows copy duplicates ("0001 - 副本.png"), as the bank builder,
+        # flow cache and DatasetLoader do, so recorded frame indices line up.
         files = sorted(
             (
                 p
                 for p in target.parent.iterdir()
-                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+                if p.is_file()
+                and p.suffix.lower() in IMAGE_EXTENSIONS
+                and "副本" not in p.name
             ),
             key=natural_key,
         )
@@ -1506,7 +1524,15 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--cluster-dir", type=Path, default=DEFAULT_CLUSTER_DIR)
+    p.add_argument(
+        "--dataset",
+        choices=sorted(CLUSTER_DIRS),
+        default=dataset_name,
+        help=f"Dataset whose temporal bank to open (default: {dataset_name}).",
+    )
+    p.add_argument(
+        "--cluster-dir", type=Path, default=None, help="Temporal bank; overrides --dataset."
+    )
     p.add_argument("--prototype", type=int, default=0)
     p.add_argument("--port", type=int, default=8768)
     p.add_argument("--columns", type=int, default=8)
@@ -1575,6 +1601,9 @@ def main(argv=None):
     )
     p.add_argument("--no-browser", action="store_true")
     args = p.parse_args(argv)
+    if args.cluster_dir is None:
+        args.cluster_dir = CLUSTER_DIRS[args.dataset]
+    print(f"Dataset {args.dataset} | cluster dir {args.cluster_dir}", flush=True)
     if not 1 <= args.port <= 65535 or not 1 <= args.columns <= 16 or args.threads < 1:
         p.error("Port must be in 1..65535, columns in 1..16, and threads positive.")
     if (

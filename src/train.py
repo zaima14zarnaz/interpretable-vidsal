@@ -96,7 +96,7 @@ WINDOW_LEN = 32
 # DHF1K and UCF Sports were cached at stride 1 (every frame); DADA-2000 is too
 # large for that (~308k windows), so its caches are built at stride 8.
 # --train-start-stride overrides the per-dataset default.
-TRAIN_START_STRIDES = {"dhf1k": 1, "ucfsports": 1, "dada2000": 8}
+TRAIN_START_STRIDES = {"dhf1k": 1, "ucfsports": 1, "dada2000": 16}
 TRAIN_START_STRIDE = 1
 
 INITIAL_EPOCHS = 200

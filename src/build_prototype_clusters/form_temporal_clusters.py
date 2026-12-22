@@ -22,8 +22,9 @@ RGB frame pairs are decoded. Torch/torchvision are imported ONLY for RAFT.
 RAFT internally computes its own optical-flow features, as required by RAFT.
 
 Input: dataset_root/<train split>/<video>/images/*.{jpg,jpeg,png,bmp,tif,tiff,webp},
-where <train split> is train/ for dhf1k and training/ for ucfsports (set
-dataset_name below). The split LABEL recorded in SQL stays "train".
+where <train split> is train/ for dhf1k and dada2000 and training/ for ucfsports
+(set dataset_name below). Windows copy duplicates ("0001 - 副本.png") are not
+frames and are skipped, as in pre_process.dataloader.DatasetLoader. The split LABEL recorded in SQL stays "train".
 Frames are naturally sorted. Windows contain contiguous frames, start every
 --stride frames, and use their last frame as target. Incomplete windows are
 excluded. Changing this convention changes which windows enter the bank.
@@ -91,15 +92,16 @@ except ImportError:
 
 FORMAT_VERSION = "fixed_stage4_temporal_clusters_v2_flow_only"
 FLOW_CACHE_SCHEMA = "bidirectional_selected_rgb_flow_npz_v2"
-dataset_name = "ucfsports"  # "dhf1k"
+dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
 
 DEFAULT_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
 # On-disk training split folder per dataset:
 #   dhf1k:     <root>/train/<video>/images
 #   ucfsports: <root>/training/<video>/{images,fixation,maps}
+#   dada2000:  <root>/train/<video>/{images,fixation,maps}
 # The SQL/window-cache split LABEL stays "train" for every dataset (it is what
 # cache_optical_flow.py indexes and what viewers query); only paths change.
-TRAIN_SPLIT_DIRS = {"dhf1k": "train", "ucfsports": "training"}
+TRAIN_SPLIT_DIRS = {"dhf1k": "train", "ucfsports": "training", "dada2000": "train"}
 if dataset_name not in TRAIN_SPLIT_DIRS:
     raise SystemExit(
         f"Unknown dataset_name {dataset_name!r}; expected one of {sorted(TRAIN_SPLIT_DIRS)}"
@@ -110,8 +112,18 @@ FRAMES_SUBDIR = "images"
 REQUIRED_SUBDIRS = {
     "dhf1k": (FRAMES_SUBDIR,),
     "ucfsports": (FRAMES_SUBDIR, "fixation", "maps"),
+    "dada2000": (FRAMES_SUBDIR, "fixation", "maps"),
 }[dataset_name]
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+def is_frame_file(path):
+    """A frame image, excluding Windows copy duplicates ("0001 - 副本.png").
+
+    Must list the same frames as DatasetLoader and cache_optical_flow.py, or
+    window starts, frame names and pair keys would disagree between them.
+    """
+    return path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES and "副本" not in path.name
 ROLES = ("invalid", "static", "moving")
 
 
@@ -545,11 +557,7 @@ def discover_windows(args):
         if not images.is_dir():
             continue
         frames = sorted(
-            (
-                p
-                for p in images.iterdir()
-                if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
-            ),
+            (p for p in images.iterdir() if is_frame_file(p)),
             key=lambda p: natural_key(p.name),
         )
         if len(frames) < args.window_len:
@@ -1858,7 +1866,7 @@ def prepare_viewer_examples(args, directory, con, data, manifest):
         if frame["video"] not in paths_by_video:
             images = Path(frame["source_path"]).parent
             paths_by_video[frame["video"]] = sorted(
-                [p for p in images.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES],
+                [p for p in images.iterdir() if is_frame_file(p)],
                 key=lambda p: natural_key(p.name))
         paths = paths_by_video[frame["video"]]
         target = frame["target_index"]
