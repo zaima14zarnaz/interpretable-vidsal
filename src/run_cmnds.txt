@@ -55,7 +55,7 @@ nohup python cache_optical_flow.py \
 
 # 2) Build UCFSports cache
 python cache_optical_flow.py \
-  --bank-dir /data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters \
+  --bank-dir /data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/temporal_clusters \
   --dataset-root /data/quantization/zaima/videosal_datasets/ucfsports \
   --cache-root /data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats \
   --splits train test --augmentations original hflip --stride 1 --window-len 32 --gpu 0
@@ -71,10 +71,20 @@ nohup python train.py \
   --phase finetune \
   --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261215_022415/epoch_131.pth \
   --temporal-cache-dir /data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats/optical_flow_training_inputs_v1/d4c177f38f0aa32708621c32d4fe8ab478147628e560ea8d043faf74d3a7f627 > out.log 2>&1 &
-# Finetune for ucfsports
-python train.py --phase finetune --dataset ucfsports --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/dhf1k_initial.pth \
-  --temporal-cache-dir /data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats/optical_flow_training_inputs_v1/533340dda35475509683ed77becbdf8284cbec2a9f35d809b87662e6abec49da
-  --temporal-cluster-dir /data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters 
+# Finetune for ucfsports 
+# a) UCFSports cache, DHF1k clusters
+python train.py \
+  --phase finetune \
+  --dataset ucfsports \
+  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/dhf1k_finetuned.pth \
+  --temporal-cache-dir /data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats/optical_flow_training_inputs_v1/65b84215e945434845e475b103212f38b9ca5a0603c02a8380788dbea0bac5ae 
+# b) UCFSports cache, UCFSports clusters
+python train.py \
+  --phase finetune \
+  --dataset ucfsports \
+  --bank-source dataset \
+  --checkpoint /home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/dhf1k_finetuned.pth \
+  --temporal-cache-dir /data/quantization/zaima/videosal_datasets/ucfsports/cached_temporal_feats/optical_flow_training_inputs_v1/65b84215e945434845e475b103212f38b9ca5a0603c02a8380788dbea0bac5ae 
 
 # Evaluation:
 python evaluation.py --dataset ucfsports --checkpoint training_outputs/ckpts/<run>/best_checkpoint.pth

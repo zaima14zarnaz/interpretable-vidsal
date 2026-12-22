@@ -1,0 +1,37 @@
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/timm/models/layers/__init__.py:49: FutureWarning: Importing from timm.models.layers is deprecated, please import via timm.layers
+  warnings.warn(f"Importing from {__name__} is deprecated, please import via timm.layers", FutureWarning)
+Dataset dada2000 | /data/quantization/zaima/videosal_datasets/dada2000/train | windows=19,741 | processing=19,741 | window_len=32 | stride=16
+Note: exhaustive stride-1 caching of all four stages is large (hundreds of GB possible in float32; float16 roughly halves that).
+/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/functional.py:505: UserWarning: torch.meshgrid: in an upcoming release, it will be required to pass the indexing argument. (Triggered internally at /pytorch/aten/src/ATen/native/TensorShape.cpp:4382.)
+  return _VF.meshgrid(tensors, **kwargs)  # type: ignore[attr-defined]
+Traceback (most recent call last):
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/cache_backbone_features.py", line 456, in <module>
+    main()
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/cache_backbone_features.py", line 279, in main
+    cache = FrozenBackboneFeatureCache(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/backbone_feature_cache.py", line 503, in __init__
+    reference_backbone = build_reference_backbone(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/backbone_feature_cache.py", line 397, in build_reference_backbone
+    backbone = VideoSwinTransformer(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/backbones/video_swin_custom.py", line 80, in __init__
+    self.backbone = SwinTransformer3D(
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/backbones/video_swin_hsfi.py", line 502, in __init__
+    self.init_weights(pretrained=pretrained)
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/backbones/video_swin_hsfi.py", line 556, in init_weights
+    self.apply(_init_weights)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1075, in apply
+    module.apply(fn)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1075, in apply
+    module.apply(fn)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1075, in apply
+    module.apply(fn)
+  [Previous line repeated 3 more times]
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1076, in apply
+    fn(self)
+  File "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/model/backbones/video_swin_hsfi.py", line 546, in _init_weights
+    trunc_normal_(m.weight, std=.02)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/timm/layers/weight_init.py", line 78, in trunc_normal_
+    return _trunc_normal_(tensor, mean, std, a, b)
+  File "/home/z/zaimazarnaz/miniconda3/envs/explainable_vidsal/lib/python3.10/site-packages/timm/layers/weight_init.py", line 39, in _trunc_normal_
+    tensor.uniform_(2 * l - 1, 2 * u - 1)
+KeyboardInterrupt

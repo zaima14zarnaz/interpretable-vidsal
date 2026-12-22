@@ -58,6 +58,14 @@ them, measured on a log scale against the detached stage-4 gate. It adds no
 parameters, so it changes nothing unless switched on; train.py switches it on
 for --phase finetune and weights it with lambda_stage3_dependency.
 
+stage3_refine_max_factor=F (> 1) makes stage 3 a bounded refinement of stage 4
+in the forward pass: G3 = normalise(G4_up * exp(beta * tanh(r / beta))), with
+r = log(G3_raw / G4_up), beta = ln F, and G4_up the stage-4 gate copied onto the
+stage-3 cells it covers. Stage 3 can then raise or lower a cell by at most F
+relative to stage 4 (before the mean-1 normalisation). It has no parameters;
+None or 1 switches it off (stage 3 independent, as before). set_stage3_refine_max_factor()
+changes it on a built model.
+
 detach_decoder_concept_inputs=True gives the decoder detached copies of the concept
 modules' outputs (activations, prototypes, concept representation, temporal
 evidence). Saliency gradients then cannot reshape the prototype assignments; only
@@ -159,6 +167,57 @@ def temporal_bank_cluster_count(cluster_dir: Union[str, os.PathLike]) -> int:
     count = manifest.get("num_prototypes")
     if not isinstance(count, int) or count < 1:
         raise ValueError(f"Temporal bank manifest has no valid num_prototypes: {manifest_path}")
+    return count
+
+
+# State-dict entries tied to a cluster bank. Loading a checkpoint into a model built
+# on another bank must skip them: they index that checkpoint's clusters.
+_TEMPORAL_BANK_STATE_PREFIX = "temporal_concept_creation."
+_TEMPORAL_BANK_STATE_NAMES = (
+    "temporal_concepts",
+    "reference_flow_hist",
+    "reference_magnitude",
+    "reference_compact",
+    "reference_global_motion",
+    "reference_role",
+    "reference_inputs",
+    "distance_weights",
+    "_extra_state",
+)
+
+
+def is_bank_tied_state_key(key: str, *, include_unbanked_prototypes: bool = False) -> bool:
+    """True for prototypes/buffers that belong to a specific cluster bank.
+
+    Always: stage-4 visual prototypes, temporal prototypes, temporal reference
+    buffers and the temporal bank identity. With include_unbanked_prototypes,
+    also the stage 1-3 visual prototypes (not tied to a bank, but prototypes).
+    """
+    if key == "concept_creations.stage4.visual_concepts":
+        return True
+    if key.startswith(_TEMPORAL_BANK_STATE_PREFIX) and key[
+        len(_TEMPORAL_BANK_STATE_PREFIX):
+    ] in _TEMPORAL_BANK_STATE_NAMES:
+        return True
+    if include_unbanked_prototypes and key in {
+        f"concept_creations.{stage}.visual_concepts" for stage in ("stage1", "stage2", "stage3")
+    }:
+        return True
+    return False
+
+
+def visual_bank_cluster_count(cluster_dir: Union[str, os.PathLike]) -> int:
+    """Number of clusters recorded in a fixed stage-4 patch-cluster bank manifest."""
+    manifest_path = Path(cluster_dir).expanduser() / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Visual cluster bank manifest not found: {manifest_path}. "
+            "Build it with form_patch_clusters.py or pass --visual-cluster-dir."
+        )
+    manifest = json.loads(manifest_path.read_text())
+    count = manifest.get("num_prototypes")
+    if not isinstance(count, int) or count < 1 or manifest.get("status") not in (None, "complete"):
+        raise ValueError(f"Visual bank manifest is incomplete or has no num_prototypes: {manifest_path}")
     return count
 
 
@@ -384,6 +443,21 @@ class TemporalConceptCreation(TemporalConceptLossMixin, nn.Module):
     def get_extra_state(self) -> Dict[str, Any]:
         return {"bank_identity": self.bank_identity}
 
+    @torch.no_grad()
+    def reinitialize_concepts_from_references(self) -> None:
+        """Set temporal_concepts to the encoded bank references, as at construction,
+        but with the current (e.g. checkpoint-loaded) temporal encoder."""
+        was_training = self.temporal_encoder.training
+        self.temporal_encoder.eval()
+        encoded = F.normalize(
+            self.temporal_encoder(
+                self.reference_inputs.to(self.temporal_concepts.device)
+            ),
+            dim=-1,
+        )
+        self.temporal_encoder.train(was_training)
+        self.temporal_concepts.copy_(encoded.to(self.temporal_concepts.dtype))
+
     def set_extra_state(self, state: Dict[str, Any]) -> None:
         if state.get("bank_identity") != self.bank_identity:
             raise RuntimeError(
@@ -589,6 +663,7 @@ class ExplainableVidSalModel(nn.Module):
         temporal_expected_clusters: int = 131,
         temporal_loss_weights: Optional[Dict[str, float]] = None,
         stage3_refine_max_factor: float = 1.0,
+        stage4_num_concepts: Optional[int] = None,
         **legacy_temporal_options: Any,
     ):
         super().__init__()
@@ -646,6 +721,13 @@ class ExplainableVidSalModel(nn.Module):
                 in_channels=self.stage_channels[stage],
                 concept_dim=concept_dim,
                 num_concepts=num_concepts,
+                # Stage 4's prototypes are tied to the fixed visual cluster bank, so
+                # their count follows that bank; stages 1-3 keep num_concepts.
+                num_visual_concepts=(
+                    int(stage4_num_concepts)
+                    if stage == "stage4" and stage4_num_concepts is not None
+                    else None
+                ),
                 hidden_dim=concept_hidden_dim,
                 top_k=top_k,
                 visual_concept_residual_weight=visual_concept_residual_weight,
@@ -714,6 +796,7 @@ class ExplainableVidSalModel(nn.Module):
             temporal_concept_dim=(
                 concept_dim if self.temporal_concept_creation is not None else None
             ),
+            stage3_refine_max_factor=stage3_refine_max_factor,
         )
         self.compute_projection_isometry = bool(compute_projection_isometry)
         self.source_weighted_gate = bool(source_weighted_gate)
@@ -779,6 +862,21 @@ class ExplainableVidSalModel(nn.Module):
             if getattr(module, "stage_name", None) == "stage4":
                 results[name] = module.initialize_visual_prototypes_from_bank(**kwargs)
         return results
+
+    def reinitialize_temporal_concepts_from_references(self) -> bool:
+        """Re-encode the temporal prototypes from the loaded temporal bank."""
+        if self.temporal_concept_creation is None:
+            return False
+        self.temporal_concept_creation.reinitialize_concepts_from_references()
+        return True
+
+    @property
+    def stage3_refine_max_factor(self) -> Optional[float]:
+        return self.saliency_prediction.stage3_refine_max_factor
+
+    def set_stage3_refine_max_factor(self, max_factor: Optional[float]) -> None:
+        """Switch the bounded stage-3 refinement on (F > 1) or off (None / 1)."""
+        self.saliency_prediction.set_stage3_refine_max_factor(max_factor)
 
     def enable_stage3_dependency_loss(self, max_factor: float = 2.0) -> None:
         """Return stage3_dependency_loss while training (used for the fine-tune phase).
@@ -1289,7 +1387,11 @@ class ExplainableVidSalModel(nn.Module):
                     self.prototype_projection_isometry_loss()
                 )
             if self.stage3_dependency_max_factor is not None and self.training:
-                gates = pred_out["stage_patch_priority_gates"]
+                # With the bound on, penalise the stage-3 gate BEFORE the bound, so
+                # stage 3 still learns to stay within the factor instead of
+                # leaning on tanh saturation.
+                gates = dict(pred_out["stage_patch_priority_gates"])
+                gates.update(pred_out.get("stage_patch_priority_gates_raw") or {})
                 if "stage3" in gates and "stage4" in gates:
                     extra["stage3_dependency_loss"] = self.stage3_dependency_loss(
                         gates["stage3"],
@@ -3548,6 +3650,68 @@ def _sinusoidal_2d_encoding(
     return torch.cat([x_ang.sin(), x_ang.cos(), y_ang.sin(), y_ang.cos()], dim=-1)
 
 
+def _normalise_refine_factor(max_factor: Optional[float]) -> Optional[float]:
+    """None for off (None or 1); otherwise a finite factor > 1."""
+    if max_factor is None:
+        return None
+    value = float(max_factor)
+    if not math.isfinite(value) or value < 1.0:
+        raise ValueError(f"stage3_refine_max_factor must be None or >= 1, got {max_factor}")
+    return None if value == 1.0 else value
+
+
+def _bound_gate_to_reference(
+    result: Dict[str, Any], reference_gate: torch.Tensor, max_factor: float
+) -> Dict[str, Any]:
+    """Make ``result``'s gate a bounded refinement of ``reference_gate``.
+
+    result: a priority output with patch_priority_gate [B, T, H, W] (mean 1).
+    reference_gate: the coarser stage's gate [B, T', h, w]; its last frame is
+    copied onto the cells it covers (same indexing as the dependency loss).
+    G = normalise(G_ref_up * exp(beta * tanh(r / beta))), r = log(G_raw / G_ref_up),
+    beta = ln(max_factor). Everything that splits the gate (source contributions,
+    concept priorities) is rescaled per cell by G / G_raw, so the shares still
+    add up to the applied gate. The raw gate and the log-correction are kept."""
+    raw = result["patch_priority_gate"].float()
+    B, T, H, W = raw.shape
+    ref = reference_gate[:, -1:].float().to(raw.device)
+    h, w = ref.shape[-2:]
+    rows = torch.arange(H, device=raw.device) * h // H
+    cols = torch.arange(W, device=raw.device) * w // W
+    ref_up = ref.index_select(-2, rows).index_select(-1, cols).expand(B, T, H, W)
+    beta = math.log(float(max_factor))
+    r = torch.log(raw + _PRIORITY_EPS) - torch.log(ref_up + _PRIORITY_EPS)
+    correction = beta * torch.tanh(r / beta)
+    unnormalised = ref_up * torch.exp(correction)
+    gate = unnormalised / unnormalised.mean(dim=(-2, -1), keepdim=True).clamp_min(
+        _PRIORITY_EPS
+    )
+    scale = gate / raw.clamp_min(_PRIORITY_EPS)  # per cell, shared by every share
+    distribution = gate / float(H * W)
+    out = dict(result)
+    out.update(
+        {
+            "priority_mask": gate.unsqueeze(1),
+            "patch_priority_gate": gate,
+            "patch_priority_distribution": distribution,
+            "patch_priority_map": distribution,
+            "patch_priority_gate_raw": raw,
+            "refine_reference_gate": ref_up,
+            "refine_log_correction": correction,
+            "refine_max_factor": max_factor,
+        }
+    )
+    if torch.is_tensor(result.get("concept_priorities")):
+        out["concept_priorities"] = result["concept_priorities"] * scale.unsqueeze(2).to(
+            result["concept_priorities"].dtype
+        )
+    if torch.is_tensor(result.get("source_contributions")):
+        out["source_contributions"] = result["source_contributions"] * scale.unsqueeze(
+            2
+        ).to(result["source_contributions"].dtype)
+    return out
+
+
 class DecoderBlock(nn.Module):
     """FiLM, decoder fusion, refinement, then last-slice residual spatial mask."""
 
@@ -3647,6 +3811,8 @@ class DecoderBlock(nn.Module):
         self.position_source_dropout = float(position_source_dropout)
         self.enable_position_source = bool(enable_position_source) and self.source_weighted_gate
         self.ablated_sources: Tuple[str, ...] = ()
+        # Set on the stage-3 block by the decoder (bounded refinement of stage 4).
+        self.refine_max_factor: Optional[float] = None
         if self.enable_position_source:
             h0, w0 = int(position_prior_resolution[0]), int(position_prior_resolution[1])
             if h0 < 1 or w0 < 1:
@@ -4173,8 +4339,11 @@ class DecoderBlock(nn.Module):
             )[0, 0]
         return prior.float()
 
-    def _source_weighted_priority(self, visual_out, temporal_out):
+    def _source_weighted_priority(self, visual_out, temporal_out, reference_gate=None):
         """Gate = sum over sources of weight_s(patch) * map_s(patch), mean 1.
+
+        With reference_gate and refine_max_factor set (stage 3), the gate is then
+        bounded around reference_gate (see _bound_gate_to_reference).
 
         Sources: visual slots, temporal slots, learned position prior. Each map_s is
         a spatial distribution (sums to 1 over patches). Weights are a per-patch
@@ -4289,6 +4458,8 @@ class DecoderBlock(nn.Module):
             ]
         if position_map is not None:
             result["position_prior_map"] = position_map[0, 0].detach()
+        if reference_gate is not None and self.refine_max_factor is not None:
+            result = _bound_gate_to_reference(result, reference_gate, self.refine_max_factor)
         return result, {"activations": torch.cat(activations, dim=2)}
 
     def _prioritize_concept_patch_activations(
@@ -4416,6 +4587,7 @@ class DecoderBlock(nn.Module):
         active_visual_prototypes: torch.Tensor,
         visual_validity_mask: torch.Tensor,
         concept_out: Optional[Dict[str, Any]] = None,
+        reference_gate: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         feature_proj = self.feature_proj(features)
         concept_proj = self.concept_proj(concept_volume)
@@ -4453,8 +4625,11 @@ class DecoderBlock(nn.Module):
                 concept_out,
             )
             if self.source_weighted_gate:
+                # reference_gate passed by keyword only when used, so wrappers
+                # of _source_weighted_priority see the usual call otherwise.
+                extra = {} if reference_gate is None else {"reference_gate": reference_gate}
                 priority_out, token_modality = self._source_weighted_priority(
-                    visual_out, (concept_out or {}).get("temporal_out")
+                    visual_out, (concept_out or {}).get("temporal_out"), **extra
                 )
             else:
                 token_modality = (
@@ -4467,6 +4642,10 @@ class DecoderBlock(nn.Module):
                 priority_out = self._prioritize_concept_patch_activations(
                     [token_modality]
                 )
+                if reference_gate is not None and self.refine_max_factor is not None:
+                    priority_out = _bound_gate_to_reference(
+                        priority_out, reference_gate, self.refine_max_factor
+                    )
             priority_mask_last = priority_out["priority_mask"]
             if self.seed_from_mask:
                 # Content comes only from this stage's own gate map (per-source
@@ -4584,6 +4763,7 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         position_source_dropout: float = 0.1,
         detach_concept_inputs: bool = False,
         freeze_prototype_projections: bool = False,
+        stage3_refine_max_factor: Optional[float] = None,
     ):
         super().__init__()
         if output_activation not in ("sigmoid", "none"):
@@ -4698,6 +4878,8 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                         nn.init.zeros_(proj.bias)
                     for parameter in proj.parameters():
                         parameter.requires_grad = False
+        self.stage3_refine_max_factor: Optional[float] = None
+        self.set_stage3_refine_max_factor(stage3_refine_max_factor)
         self.patch_logit_head = nn.Conv2d(decoder_channels, 1, kernel_size=1)
         self.side_feature_heads = nn.ModuleDict(
             {
@@ -4730,6 +4912,17 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         side_fusion_init = torch.full((num_logits,), -2.0)
         side_fusion_init[0] = 4.0
         self.side_fusion_logits = nn.Parameter(side_fusion_init)
+
+    def set_stage3_refine_max_factor(self, max_factor: Optional[float]) -> None:
+        """Bound the stage-3 gate around the stage-4 gate (F > 1), or not (None / 1)."""
+        value = _normalise_refine_factor(max_factor)
+        if value is not None and not (
+            "stage3" in self.fusion_blocks and "stage4" in self.fusion_blocks
+        ):
+            raise ValueError("stage3_refine_max_factor needs stage3 and stage4 decoder blocks.")
+        self.stage3_refine_max_factor = value
+        if "stage3" in self.fusion_blocks:
+            self.fusion_blocks["stage3"].refine_max_factor = value
 
     def _fuse_main_and_side_logits(
         self,
@@ -4840,6 +5033,7 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         stage_patch_priority_maps: Dict[str, torch.Tensor] = {}
         stage_patch_priority_distributions: Dict[str, torch.Tensor] = {}
         stage_patch_priority_gates: Dict[str, torch.Tensor] = {}
+        stage_patch_priority_gates_raw: Dict[str, torch.Tensor] = {}
         decoded_stage_volumes: Optional[Dict[str, torch.Tensor]] = (
             {} if return_details else None
         )
@@ -4896,7 +5090,14 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                 active_visual_prototypes=active_visual_prototypes,
                 visual_validity_mask=visual_validity_mask,
                 concept_out=stage_concept_out,
+                reference_gate=(
+                    stage_patch_priority_gates.get("stage4")
+                    if stage == "stage3" and self.stage3_refine_max_factor is not None
+                    else None
+                ),
             )
+            if "patch_priority_gate_raw" in mask_outputs:
+                stage_patch_priority_gates_raw[stage] = mask_outputs["patch_priority_gate_raw"]
             if "patch_priority_distribution" in mask_outputs:
                 stage_patch_priority_distributions[stage] = mask_outputs[
                     "patch_priority_distribution"
@@ -5087,6 +5288,8 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             "stage_patch_priority_maps": stage_patch_priority_maps,
             "stage_patch_priority_distributions": stage_patch_priority_distributions,
             "stage_patch_priority_gates": stage_patch_priority_gates,
+            "stage_patch_priority_gates_raw": stage_patch_priority_gates_raw,
+            "stage3_refine_max_factor": self.stage3_refine_max_factor,
         }
         if return_details:
             out["stage_concept_volumes"] = stage_concept_volumes

@@ -39,6 +39,14 @@ class DatasetLoader(Dataset):
         __getitem__ samples one random valid clip start from that video. This
         matches the original HSFI-Net training loader's one-random-clip-per-video
         behavior, while keeping this loader's paths, transforms, and return type.
+
+    Cached-feature alignment (``train_start_stride``):
+        With random_train_sampling=True, random starts are drawn from every
+        ``train_start_stride``-th frame (0, s, 2s, ...) instead of every frame.
+        Set it to the ``--stride`` used by cache_backbone_features.py so every
+        sampled training window has a cached entry (DADA-2000: 8). The default
+        of 1 keeps the original frame-level sampling (DHF1K, UCF Sports).
+        Deterministic enumeration is unaffected and keeps using ``stride``.
     """
 
     IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
@@ -53,17 +61,35 @@ class DatasetLoader(Dataset):
         transform_sal: Optional[Callable] = None,
         random_train_sampling: bool = False,
         return_sample_metadata: bool = False,
+        pad_start: bool = False,
+        train_start_stride: int = 1,
     ):
+        """``pad_start`` (evaluation only): also index windows that start before
+        frame 0, padded with copies of the first frame (TMFI-Net's test protocol),
+        so every frame with a saliency map is a window's last frame once, and
+        videos shorter than ``window_len`` are kept. Such windows have a negative
+        ``window_start``; their metadata records ``padded_frames``."""
         if window_len < 1:
             raise ValueError(f"window_len must be >= 1, got {window_len}")
         if stride < 1:
             raise ValueError(f"stride must be >= 1, got {stride}")
+        if train_start_stride < 1:
+            raise ValueError(f"train_start_stride must be >= 1, got {train_start_stride}")
+        if train_start_stride > 1 and not random_train_sampling:
+            raise ValueError(
+                "train_start_stride only applies with random_train_sampling=True; "
+                "use stride for deterministic windows."
+            )
 
         self.dataset_dir = os.path.abspath(dataset_dir)
         self.window_len = window_len
         self.stride = stride
+        self.train_start_stride = int(train_start_stride)
         self.random_train_sampling = random_train_sampling
         self.return_sample_metadata = bool(return_sample_metadata)
+        if pad_start and random_train_sampling:
+            raise ValueError("pad_start is for deterministic evaluation windows only.")
+        self.pad_start = bool(pad_start)
 
         # Preferred: one synchronized transform for RGB window + saliency + fixation.
         self.joint_transform = joint_transform
@@ -100,16 +126,20 @@ class DatasetLoader(Dataset):
                 continue
 
             frame_names = self._list_image_names(images_dir)
-            if len(frame_names) < window_len:
+            if not frame_names or (len(frame_names) < window_len and not self.pad_start):
                 continue
 
             n_frames = len(frame_names)
             valid_starts: List[int] = []
 
-            # HSFI-Net training samples random starts at frame-level granularity,
-            # not at the deterministic sliding-window stride.
-            candidate_stride = 1 if random_train_sampling else stride
-            for start in range(0, n_frames - window_len + 1, candidate_stride):
+            # HSFI-Net training samples random starts at frame-level granularity
+            # (train_start_stride=1), not at the deterministic sliding-window
+            # stride. A larger train_start_stride keeps starts on the grid of
+            # cached windows (0, s, 2s, ...), the same grid the cache enumerates.
+            candidate_stride = self.train_start_stride if random_train_sampling else stride
+            # With pad_start, the first window ends at frame 0 (start = 1 - window_len).
+            first_start = -(window_len - 1) if self.pad_start else 0
+            for start in range(first_start, n_frames - window_len + 1, candidate_stride):
                 final_fname = frame_names[start + window_len - 1]
 
                 # Only index windows with valid final-frame supervision.
@@ -152,10 +182,11 @@ class DatasetLoader(Dataset):
 
     @classmethod
     def _list_image_names(cls, images_dir: str) -> List[str]:
+        # Skip Windows copy duplicates ("0001 - 副本.png") found in DADA-2000.
         image_files = [
             f
             for f in os.listdir(images_dir)
-            if f.lower().endswith(cls.IMAGE_EXTS)
+            if f.lower().endswith(cls.IMAGE_EXTS) and "副本" not in f
         ]
         image_files.sort(key=cls._natural_key)
         return image_files
@@ -215,7 +246,11 @@ class DatasetLoader(Dataset):
         fixations_dir = os.path.join(video_path, "fixation")
 
         frame_names = self.video_frame_names[video_filename]
-        window_frames = frame_names[start : start + self.window_len]
+        padded_frames = max(0, -int(start))
+        # Frames before frame 0 are copies of the first frame (pad_start only).
+        window_frames = [frame_names[0]] * padded_frames + frame_names[
+            max(0, start) : start + self.window_len
+        ]
 
         if len(window_frames) != self.window_len:
             raise RuntimeError(
@@ -298,9 +333,11 @@ class DatasetLoader(Dataset):
             "split": os.path.basename(self.dataset_dir.rstrip(os.sep)),
             "video_id": video_filename,
             "window_start": int(start),
+            "padded_frames": int(padded_frames),
             "frame_names": list(window_frames),
             "window_len": int(self.window_len),
             "stride": int(self.stride),
+            "train_start_stride": int(self.train_start_stride),
             "random_train_sampling": bool(self.random_train_sampling),
             "content_hw": (height, width),
             "original_spatial_hw": (height, width),

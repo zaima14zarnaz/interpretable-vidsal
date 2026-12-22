@@ -53,6 +53,8 @@ from model.model import (
     TEMPORAL_SPLIT_LABELS,
     dataset_path,
     temporal_bank_cluster_count,
+    visual_bank_cluster_count,
+    is_bank_tied_state_key,
     VisualConceptCreation,
     build_patch_cluster_reference_checkpoint_metadata,
     CACHE_ROOT as DEFAULT_BACKBONE_FEATURE_CACHE_ROOT,
@@ -74,11 +76,28 @@ SHOW_PROGRESS_BAR = sys.stdout.isatty()
 # configure_dataset("ucfsports") maps data and caches to ucfsports (see
 # model.model.dataset_path) and keeps the DHF1K visual/temporal cluster banks.
 DATASET = DEFAULT_DATASET
+# Which cluster banks the model uses (--bank-source):
+#   dhf1k:   the DHF1K visual and temporal banks, for any --dataset (default).
+#   dataset: the --dataset's own visual and temporal banks (ucfsports/...); a
+#            DHF1K checkpoint then loads everything except the bank-tied prototypes,
+#            which are re-initialised from the new banks.
+BANK_SOURCES = ("dhf1k", "dataset")
+DEFAULT_BANK_SOURCE = "dhf1k"
+BANK_SOURCE = DEFAULT_BANK_SOURCE
+# Stage-4 visual prototype count; None = "num_concepts" (561, the DHF1K bank).
+STAGE4_NUM_CONCEPTS: Optional[int] = None
 DHF1K_TRAIN_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/train"
 DHF1K_VAL_DATASET_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/val"
 TRAIN_DATASET_DIR = DHF1K_TRAIN_DATASET_DIR
 VAL_DATASET_DIR = DHF1K_VAL_DATASET_DIR
 WINDOW_LEN = 32
+# Training window starts are drawn from every Nth frame (0, N, 2N, ...) so they
+# match the backbone-feature and optical-flow caches built with --stride N.
+# DHF1K and UCF Sports were cached at stride 1 (every frame); DADA-2000 is too
+# large for that (~308k windows), so its caches are built at stride 8.
+# --train-start-stride overrides the per-dataset default.
+TRAIN_START_STRIDES = {"dhf1k": 1, "ucfsports": 1, "dada2000": 8}
+TRAIN_START_STRIDE = 1
 
 INITIAL_EPOCHS = 200
 FINETUNE_EPOCHS = 200
@@ -101,7 +120,8 @@ BACKBONE_FEATURE_CACHE_READ_ONLY = False
 BACKBONE_FEATURE_CACHE_STORAGE_DTYPE = "float16"
 
 # Fixed stage4 patch-cluster appearance references (immutable memberships).
-VISUAL_CLUSTER_DIR = DEFAULT_PATCH_CLUSTER_DIR
+DHF1K_VISUAL_CLUSTER_DIR = DEFAULT_PATCH_CLUSTER_DIR
+VISUAL_CLUSTER_DIR = DHF1K_VISUAL_CLUSTER_DIR
 VISUAL_CLUSTER_MAX_PATCHES_PER_PROTOTYPE = 0  # 0 = all fixed reference members
 VISUAL_CLUSTER_SEED = 42
 
@@ -192,6 +212,13 @@ PRIORITY_LOSS_WEIGHT = PRIORITY_MAP_LOSS_WEIGHT
 STAGE3_DEPENDENCY_WEIGHT = 1.0
 STAGE3_DEPENDENCY_MAX_FACTOR = 2.0
 
+# Fine-tune phase only: stage 3 is a bounded refinement of stage 4 in the forward
+# pass (G3 = normalise(G4_up * exp(beta * tanh(r / beta))), beta = ln F), so it can
+# move a cell at most this factor away from stage 4. None switches it off. Off in
+# the initial phase; a resumed run keeps its checkpoint's value. Saved in the
+# checkpoint's model_config, so evaluation.py applies it automatically.
+STAGE3_REFINE_MAX_FACTOR = 2.0
+
 # Epochs 1..N: zero dense/CC/SIM/NSS/KL, side-stage, and priority-map loss weights.
 # From epoch N+1 onward, restore the values configured in LOSS_LAMBDA below.
 INTERPRETABILITY_LOSS_WARMUP_EPOCHS = 0
@@ -264,23 +291,30 @@ LOSS_LAMBDA = {
 
 
 
-def configure_dataset(dataset: str) -> None:
-    """Point dataset and cache paths at ``dataset``.
+def configure_dataset(dataset: str, bank_source: str = DEFAULT_BANK_SOURCE) -> None:
+    """Point dataset, cache and cluster-bank paths at ``dataset``.
 
-    dhf1k keeps the DHF1K constants above unchanged. ucfsports is a fine-tune
-    of the DHF1K checkpoint: it reads ucfsports/{training,testing} and the
-    ucfsports caches (optical-flow windows built against the DHF1K temporal
-    bank, and ucfsports/cached_vis_feats), but keeps the DHF1K visual and
-    temporal cluster banks, so the checkpoint's learned prototypes keep their
-    meaning. The backbone stays frozen and FINETUNE_LR is unchanged.
+    Data folders and caches always follow ``dataset`` (dhf1k keeps the DHF1K
+    constants above). The cluster banks follow ``bank_source``:
+      dhf1k:   the DHF1K visual/temporal banks, so a DHF1K checkpoint's learned
+               prototypes keep their meaning (the ucfsports caches must then be
+               built against the DHF1K banks).
+      dataset: the dataset's own banks, at the DHF1K paths with "dhf1k" swapped
+               for the dataset (override with --visual-cluster-dir /
+               --temporal-cluster-dir). The stage-4 visual and the temporal
+               prototype counts are read from those banks' manifests.
     Call before building the argument parser so its defaults follow.
     """
-    global DATASET, TRAIN_DATASET_DIR, VAL_DATASET_DIR, BACKBONE_FEATURE_CACHE_ROOT
+    global DATASET, BANK_SOURCE, TRAIN_DATASET_DIR, VAL_DATASET_DIR
+    global BACKBONE_FEATURE_CACHE_ROOT, VISUAL_CLUSTER_DIR, STAGE4_NUM_CONCEPTS
     global TEMPORAL_CACHE_DIR, TEMPORAL_CLUSTER_DIR, TEMPORAL_EXPECTED_CLUSTERS
-    global TEMPORAL_TRAIN_SPLIT, TEMPORAL_VAL_SPLIT
+    global TEMPORAL_TRAIN_SPLIT, TEMPORAL_VAL_SPLIT, TRAIN_START_STRIDE
     if dataset not in SUPPORTED_DATASETS:
         raise ValueError(f"--dataset must be one of {SUPPORTED_DATASETS}, got {dataset!r}.")
+    if bank_source not in BANK_SOURCES:
+        raise ValueError(f"--bank-source must be one of {BANK_SOURCES}, got {bank_source!r}.")
     DATASET = dataset
+    BANK_SOURCE = bank_source
     TRAIN_DATASET_DIR = dataset_path(DHF1K_TRAIN_DATASET_DIR, dataset)
     VAL_DATASET_DIR = dataset_path(DHF1K_VAL_DATASET_DIR, dataset)
     # Caches follow the dataset ...
@@ -288,11 +322,27 @@ def configure_dataset(dataset: str) -> None:
     BACKBONE_FEATURE_CACHE_ROOT = dataset_path(
         str(DEFAULT_BACKBONE_FEATURE_CACHE_ROOT), dataset
     )
-    # ... cluster banks stay DHF1K (VISUAL_CLUSTER_DIR is never remapped).
-    TEMPORAL_CLUSTER_DIR = DHF1K_TEMPORAL_CLUSTER_DIR
-    TEMPORAL_EXPECTED_CLUSTERS = DHF1K_TEMPORAL_EXPECTED_CLUSTERS
+    # ... cluster banks follow --bank-source.
+    if bank_source == "dataset" and dataset != "dhf1k":
+        VISUAL_CLUSTER_DIR = dataset_path(str(DHF1K_VISUAL_CLUSTER_DIR), dataset)
+        TEMPORAL_CLUSTER_DIR = dataset_path(DHF1K_TEMPORAL_CLUSTER_DIR, dataset)
+        TEMPORAL_EXPECTED_CLUSTERS = None  # read from the bank manifest
+        STAGE4_NUM_CONCEPTS = None  # resolved from the visual bank manifest
+    else:
+        VISUAL_CLUSTER_DIR = DHF1K_VISUAL_CLUSTER_DIR
+        TEMPORAL_CLUSTER_DIR = DHF1K_TEMPORAL_CLUSTER_DIR
+        TEMPORAL_EXPECTED_CLUSTERS = DHF1K_TEMPORAL_EXPECTED_CLUSTERS
+        STAGE4_NUM_CONCEPTS = None
     TEMPORAL_TRAIN_SPLIT = TEMPORAL_SPLIT_LABELS[dataset]["train"]
     TEMPORAL_VAL_SPLIT = TEMPORAL_SPLIT_LABELS[dataset]["val"]
+    TRAIN_START_STRIDE = TRAIN_START_STRIDES.get(dataset, 1)
+
+
+def resolve_stage4_num_concepts(visual_cluster_dir: Optional[str]) -> Optional[int]:
+    """Stage-4 prototype count: None (num_concepts) for DHF1K banks, else the bank's."""
+    if BANK_SOURCE != "dataset" or DATASET == "dhf1k":
+        return STAGE4_NUM_CONCEPTS
+    return visual_bank_cluster_count(visual_cluster_dir or VISUAL_CLUSTER_DIR)
 
 
 def resolve_temporal_expected_clusters(
@@ -309,12 +359,13 @@ def resolve_temporal_expected_clusters(
     return temporal_bank_cluster_count(cluster_dir)
 
 
-def _parse_dataset_arg(argv: Optional[Sequence[str]] = None) -> str:
-    """Read only --dataset, so the full parser can take dataset-specific defaults."""
+def _parse_dataset_arg(argv: Optional[Sequence[str]] = None) -> Tuple[str, str]:
+    """Read only --dataset and --bank-source, so the full parser can take their defaults."""
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--dataset", choices=SUPPORTED_DATASETS, default=DEFAULT_DATASET)
+    pre.add_argument("--bank-source", choices=BANK_SOURCES, default=DEFAULT_BANK_SOURCE)
     known, _ = pre.parse_known_args(argv)
-    return known.dataset
+    return known.dataset, known.bank_source
 
 def get_model_kwargs(
     *,
@@ -330,6 +381,7 @@ def get_model_kwargs(
     temporal_expected_clusters: Optional[int] = None,
     temporal_loss_weights: Optional[Dict[str, float]] = None,
     window_len: int = WINDOW_LEN,
+    stage4_num_concepts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """One architecture configuration shared by training and evaluation.
 
@@ -412,6 +464,14 @@ def get_model_kwargs(
         ),
         "visual_anchor_pool_per_cluster": VISUAL_ANCHOR_POOL_PER_CLUSTER,
         "visual_anchor_batch_size": VISUAL_ANCHOR_BATCH_SIZE,
+        # None = num_concepts (DHF1K bank); a dataset's own bank sets its count.
+        "stage4_num_concepts": (
+            stage4_num_concepts
+            if stage4_num_concepts is not None
+            else resolve_stage4_num_concepts(
+                VISUAL_CLUSTER_DIR if visual_cluster_dir is None else visual_cluster_dir
+            )
+        ),
     }
 
 
@@ -1040,7 +1100,7 @@ def _resolve_temporal_cache_dir(
             f"{found}\n"
             "Pass --temporal-cache-dir pointing directly to the matching namespace, or build one with:\n"
             f"  cache_optical_flow.py --bank-dir {cluster_dir} --cache-root {root} "
-            f"--window-len {window_len} --stride 1 --splits {splits} --augmentations original hflip"
+            f"--window-len {window_len} --stride {TRAIN_START_STRIDE} --splits {splits} --augmentations original hflip"
         )
     return str(matches[0])
 
@@ -1121,7 +1181,9 @@ class TemporalFlowCache:
             except KeyError as exc:
                 raise KeyError(
                     f"Missing temporal cache entry: {split}/{video}, start={start}, view={augmentation}. "
-                    "Training samples random starts, so cache --stride 1 or export the exact trainer window index."
+                    f"Training samples random starts on a stride-{TRAIN_START_STRIDE} grid "
+                    f"(--train-start-stride), so build the cache with --stride {TRAIN_START_STRIDE} "
+                    "(or 1), or export the exact trainer window index."
                 ) from exc
             cached = item["metadata"]
             names = [Path(str(name)).name for name in meta["frame_names"]]
@@ -1151,8 +1213,9 @@ def _cached_temporal_view(
 
 
 def _parse_args() -> argparse.Namespace:
+    global TRAIN_START_STRIDE
     # --dataset first: it sets the dataset/temporal defaults used below.
-    configure_dataset(_parse_dataset_arg())
+    configure_dataset(*_parse_dataset_arg())
     parser = argparse.ArgumentParser(description="Train ExplainableSaliency model.")
     parser.add_argument(
         "--dataset",
@@ -1163,6 +1226,37 @@ def _parse_args() -> argparse.Namespace:
             "and ucfsports/testing with the ucfsports caches; the DHF1K visual and "
             "temporal cluster banks are kept (use with --phase finetune --checkpoint "
             f"<DHF1K checkpoint>). Default: {DEFAULT_DATASET}."
+        ),
+    )
+    parser.add_argument(
+        "--bank-source",
+        choices=BANK_SOURCES,
+        default=DEFAULT_BANK_SOURCE,
+        help=(
+            "Cluster banks to use. dhf1k (default): the DHF1K visual and temporal "
+            "banks for every --dataset. dataset: the --dataset's own banks "
+            "(<root>/<dataset>/concept_clusters/...); with --phase finetune a DHF1K "
+            "checkpoint then loads everything except the bank-tied prototypes, which "
+            "are re-initialised from the new banks."
+        ),
+    )
+    parser.add_argument(
+        "--bank-swap-warmstart-steps",
+        type=int,
+        default=0,
+        help=(
+            "--bank-source dataset + finetune: encoder warm-start steps when the "
+            "stage-4 prototypes are re-initialised from the new visual bank. 0 "
+            "(default) keeps the checkpoint's visual encoder unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--reinit-stage123-prototypes",
+        action="store_true",
+        help=(
+            "--bank-source dataset + finetune: also leave the stage 1-3 visual "
+            "prototypes at their fresh initialisation instead of loading them from "
+            "the checkpoint (they are not tied to a bank)."
         ),
     )
     parser.add_argument(
@@ -1253,6 +1347,17 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--window-len", type=int, default=WINDOW_LEN)
     parser.add_argument(
+        "--train-start-stride",
+        type=int,
+        default=TRAIN_START_STRIDE,
+        help=(
+            "Draw random training window starts from every Nth frame (0, N, 2N, ...). "
+            "Must equal the --stride used to build this dataset's training caches "
+            "(backbone features and optical flow). Default for this dataset: "
+            f"{TRAIN_START_STRIDE} (dhf1k/ucfsports 1, dada2000 8)."
+        ),
+    )
+    parser.add_argument(
         "--temporal-concepts",
         action=argparse.BooleanOptionalAction,
         default=TEMPORAL_CONCEPTS_ON,
@@ -1306,6 +1411,9 @@ def _parse_args() -> argparse.Namespace:
         help="Window-cache split label for validation windows (ucfsports: test).",
     )
     args = parser.parse_args()
+    if args.train_start_stride < 1:
+        parser.error("--train-start-stride must be >= 1.")
+    TRAIN_START_STRIDE = int(args.train_start_stride)
     if args.phase in ("finetune", "resume") and not args.checkpoint:
         parser.error(
             f"{args.phase.capitalize()} (--phase {args.phase}) requires --checkpoint <path>."
@@ -1314,8 +1422,10 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--visual-cluster-max-patches-per-prototype must be >= 0.")
     if args.visual_cluster_seed < 0:
         parser.error("--visual-cluster-seed must be >= 0.")
-    if args.visual_init_warmstart_steps < 0:
-        parser.error("--visual-init-warmstart-steps must be >= 0.")
+    if args.visual_init_warmstart_steps < 0 or args.bank_swap_warmstart_steps < 0:
+        parser.error("Warm-start step counts must be >= 0.")
+    if args.bank_source == "dataset" and args.dataset == "dhf1k":
+        parser.error("--bank-source dataset is for non-DHF1K datasets; DHF1K already uses its own banks.")
     for name in ("visual_anchor_weight", "visual_anchor_proto_weight"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
@@ -1448,6 +1558,69 @@ def _load_model_checkpoint(
         )
         for key in allowed_missing:
             print(f"  {key}")
+
+
+def _load_model_checkpoint_except_bank_prototypes(
+    model: ExplainableVidSalModel,
+    checkpoint: dict,
+    checkpoint_path: str,
+    *,
+    include_unbanked_prototypes: bool = False,
+) -> List[str]:
+    """Load every weight except those tied to the checkpoint's cluster banks.
+
+    Used when the model is built on another dataset's banks: backbone, encoders,
+    decoder, position prior and source-weight MLPs come from the checkpoint; the
+    stage-4 visual prototypes, temporal prototypes and temporal bank buffers keep
+    the new banks' values. Any other missing key or shape mismatch is an error.
+    """
+    own = model.state_dict()
+    skipped = sorted(
+        k
+        for k in checkpoint["model_state_dict"]
+        if is_bank_tied_state_key(k, include_unbanked_prototypes=include_unbanked_prototypes)
+    )
+    state_dict = {
+        k: v
+        for k, v in checkpoint["model_state_dict"].items()
+        if not is_bank_tied_state_key(k, include_unbanked_prototypes=include_unbanked_prototypes)
+    }
+    mismatched = [
+        f"{k}: checkpoint {tuple(v.shape)} vs model {tuple(own[k].shape)}"
+        for k, v in state_dict.items()
+        if k in own and torch.is_tensor(v) and tuple(v.shape) != tuple(own[k].shape)
+    ]
+    if mismatched:
+        raise RuntimeError(
+            f"Cannot transfer '{checkpoint_path}' to the new banks: these non-prototype "
+            "weights have other shapes (for a temporal_encoder input layer, the two "
+            "temporal banks were built with different descriptor settings or weights):\n  "
+            + "\n  ".join(mismatched)
+        )
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    missing = [
+        k
+        for k in incompatible.missing_keys
+        if not is_bank_tied_state_key(k, include_unbanked_prototypes=include_unbanked_prototypes)
+        and not _is_allowed_missing_fine_unary_key(k)
+    ]
+    unexpected = [
+        k for k in incompatible.unexpected_keys if not _is_obsolete_fifo_state_key(k)
+    ]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Failed to transfer '{checkpoint_path}' except bank prototypes.\n"
+            + ("missing keys:\n  " + "\n  ".join(missing) + "\n" if missing else "")
+            + ("unexpected keys:\n  " + "\n  ".join(unexpected) if unexpected else "")
+        )
+    print(
+        f"Loaded all weights except bank-tied prototypes from {checkpoint_path} "
+        f"({len(skipped)} entries kept from the new banks: "
+        + ", ".join(skipped)
+        + ")",
+        flush=True,
+    )
+    return skipped
 
 
 def _verify_patch_cluster_checkpoint_metadata(
@@ -2668,10 +2841,12 @@ def main() -> None:
         )
     print(
         f"Dataset: {DATASET} | train={TRAIN_DATASET_DIR} | val={VAL_DATASET_DIR} | "
+        f"train_start_stride={args.train_start_stride} | "
         f"temporal_cluster_dir={args.temporal_cluster_dir} | "
         f"temporal_cache_dir={args.temporal_cache_dir} | "
         f"temporal_splits={args.temporal_train_split}/{args.temporal_val_split} | "
         f"temporal_clusters={args.temporal_expected_clusters} | "
+        f"bank_source={BANK_SOURCE} | "
         f"visual_cluster_dir={args.visual_cluster_dir} | "
         f"backbone_feature_cache={BACKBONE_FEATURE_CACHE_ROOT} | "
         f"freeze_backbone={FREEZE_BACKBONE} | finetune_lr={FINETUNE_LR:.1e}"
@@ -2744,18 +2919,22 @@ def main() -> None:
             "temporal_optical_flow": args.temporal_optical_flow_weight,
         },
         window_len=args.window_len,
+        stage4_num_concepts=resolve_stage4_num_concepts(args.visual_cluster_dir),
     )
+    # stride is recorded in each sample's metadata and the backbone-cache identity,
+    # so it matches the cache's --stride; train_start_stride sets the start grid.
     train_dataset = DatasetLoader(
         TRAIN_DATASET_DIR,
         window_len=args.window_len,
-        stride=1,
+        stride=args.train_start_stride,
         random_train_sampling=True,
         return_sample_metadata=USE_CACHED_BACKBONE_FEATURES or args.temporal_concepts,
+        train_start_stride=args.train_start_stride,
     )
     val_dataset = DatasetLoader(
         VAL_DATASET_DIR,
         window_len=args.window_len,
-        stride=1,
+        stride=32,
         random_train_sampling=False,
         return_sample_metadata=USE_CACHED_BACKBONE_FEATURES or args.temporal_concepts,
     )
@@ -2793,7 +2972,9 @@ def main() -> None:
     )
 
     print(
-        f"Train: {len(train_dataset)} windows ({TRAIN_DATASET_DIR}) | "
+        f"Train: {len(train_dataset)} videos, "
+        f"{sum(len(v) for v in train_dataset.video_random_starts.values())} candidate starts "
+        f"(stride {args.train_start_stride}) ({TRAIN_DATASET_DIR}) | "
         f"Val: {len(val_dataset)} windows ({VAL_DATASET_DIR}) | "
         f"window_len={args.window_len}"
     )
@@ -2811,13 +2992,54 @@ def main() -> None:
     checkpoint = None
     if loads_checkpoint:
         checkpoint = _read_checkpoint(args.checkpoint)
-        _load_model_checkpoint(model, checkpoint, args.checkpoint)
-        _verify_patch_cluster_checkpoint_metadata(
-            model,
-            checkpoint,
-            is_resume=is_resume,
-            checkpoint_path=args.checkpoint,
-        )
+        bank_swap = is_finetune and BANK_SOURCE == "dataset" and checkpoint.get(
+            "bank_source", "dhf1k"
+        ) != "dataset"
+        if bank_swap:
+            # New banks: transfer everything but the bank-tied prototypes, then
+            # re-initialise those from the new banks with the transferred encoders.
+            _load_model_checkpoint_except_bank_prototypes(
+                model,
+                checkpoint,
+                args.checkpoint,
+                include_unbanked_prototypes=args.reinit_stage123_prototypes,
+            )
+            init_report = model.initialize_visual_prototypes_from_bank(
+                directory=args.visual_cluster_dir,
+                pool_per_cluster=VISUAL_INIT_POOL_PER_CLUSTER,
+                init=VISUAL_INIT_MODE,
+                warmstart_steps=args.bank_swap_warmstart_steps,
+                warmstart_batch_size=VISUAL_INIT_WARMSTART_BATCH_SIZE,
+                warmstart_lr=VISUAL_INIT_WARMSTART_LR,
+                seed=SEED,
+            )
+            for stage_name, report in init_report.items():
+                print(
+                    f"Visual prototypes re-initialised from {args.visual_cluster_dir} "
+                    f"[{stage_name}] | mode={report['init']} | pool={report['pool_patches']} | "
+                    f"warmstart_steps={report['warmstart_steps']} | "
+                    f"before={report['before']} | after={report['after']}",
+                    flush=True,
+                )
+            if model.reinitialize_temporal_concepts_from_references():
+                print(
+                    "Temporal prototypes re-initialised from the "
+                    f"{DATASET} temporal bank ({args.temporal_cluster_dir}) "
+                    "with the checkpoint's temporal encoder.",
+                    flush=True,
+                )
+            print(
+                "Skipped patch_cluster_reference check: the visual bank changed on purpose.",
+                flush=True,
+            )
+        else:
+            _load_model_checkpoint(model, checkpoint, args.checkpoint)
+            _verify_patch_cluster_checkpoint_metadata(
+                model,
+                checkpoint,
+                is_resume=is_resume,
+                checkpoint_path=args.checkpoint,
+            )
         if is_resume:
             train_lr, train_weight_decay = _optimizer_hparams_from_checkpoint(
                 checkpoint, args.checkpoint
@@ -2861,6 +3083,21 @@ def main() -> None:
         }
     elif is_resume and checkpoint is not None:
         stage3_dependency = checkpoint.get("stage3_dependency")
+    # Bounded stage-3 refinement (forward pass): on for finetune, the checkpoint's
+    # value for resume, off for initial.
+    if is_finetune:
+        stage3_refine = STAGE3_REFINE_MAX_FACTOR
+    elif is_resume and checkpoint is not None:
+        stage3_refine = (checkpoint.get("model_config") or {}).get("stage3_refine_max_factor")
+    else:
+        stage3_refine = None
+    model.set_stage3_refine_max_factor(stage3_refine)
+    model_kwargs["stage3_refine_max_factor"] = model.stage3_refine_max_factor
+    print(
+        f"Stage-3 bounded refinement: "
+        f"{'ON | max_factor=' + str(model.stage3_refine_max_factor) if model.stage3_refine_max_factor else 'OFF'}",
+        flush=True,
+    )
     if stage3_dependency is not None:
         model.enable_stage3_dependency_loss(stage3_dependency["max_factor"])
         LOSS_LAMBDA["lambda_stage3_dependency"] = float(stage3_dependency["weight"])
@@ -3045,6 +3282,7 @@ def main() -> None:
             "model_state_dict": model.state_dict(),
             "model_config": dict(model_kwargs),
             "dataset": DATASET,
+            "bank_source": BANK_SOURCE,
             "temporal_data_config": {
                 "dataset": DATASET,
                 "cluster_dir": (
@@ -3057,6 +3295,7 @@ def main() -> None:
                     else None
                 ),
                 "window_len": args.window_len,
+                "train_start_stride": args.train_start_stride,
                 "train_split": args.temporal_train_split,
                 "val_split": args.temporal_val_split,
             },

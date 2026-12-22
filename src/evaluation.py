@@ -13,6 +13,7 @@ Edit the module-level constants below (especially CHECKPOINT_PATH) and run:
     python evaluation.py --stage_map_eval M_tmp       # stage-4 temporal priority alone
     python evaluation.py --stage_map_eval M_vis       # stage-4 visual priority alone
     python evaluation.py --stage_map_eval M_pos       # stage-4 position prior alone
+    python evaluation.py --coarse_map_eval stage4     # final map pooled to the stage-4 grid
     python evaluation.py --dataset ucfsports --checkpoint /path/to/best.pth
                                                       # ucfsports/testing + ucfsports caches, DHF1K banks
 
@@ -32,6 +33,15 @@ recovered as source_contributions / source_weights, up to one positive factor
 per frame that the min-max scaling removes. It cannot be combined with
 --gate_ablation.
 
+--coarse_map_eval stage3|stage4 is the resolution control for --stage_map_eval:
+the final predicted map is average-pooled to that stage's gate grid (the shape
+of prediction_out["stage_patch_priority_gates"][stage], 7 x 12 at stage 4) and
+then post-processed exactly like a gate map (bilinear upsample, Gaussian blur,
+per-sample min-max). If it scores about as low as the gate map in SIM / NSS, the
+gap between the gate and the final map comes from resolution alone. It cannot be
+combined with --stage_map_eval other than final; it can be combined with
+--gate_ablation (the ablated final map is then pooled).
+
 --gate_ablation intervenes on the gate of the --ablation_stages decoder blocks
 (default stage4 only) and scores the resulting map (causal test):
     none       no intervention
@@ -47,6 +57,23 @@ per frame that the min-max scaling removes. It cannot be combined with
     python evaluation.py --gate_ablation uniform
     python evaluation.py --gate_ablation visual --ablation_stages stage4
     python evaluation.py --gate_ablation uniform --ablation_stages stage3,stage4
+
+With the bounded stage-3 refinement on (stage3_refine_max_factor > 1), stage 3's
+gate is G3 = normalise(G4_up * exp(beta * tanh(r / beta))). By default
+(--stage3_ablation_point before_bound) uniform / shuffle at stage 3 act on stage
+3's OWN gate (before the bound), and the bound is then applied again around the
+stage-4 gate: this tests what stage 3 contributes, while the stage-4 layout stays.
+--stage3_ablation_point after_bound intervenes on the applied (bounded) gate
+instead, which also destroys the stage-4 layout carried into stage 3.
+
+--pad-start scores every frame, as TMFI-Net's test script does: windows may
+start before frame 0, padded with copies of the first frame, so frames 0..30
+(and videos shorter than the window) are scored too. Padded windows are not in
+the optical-flow cache; their flow is computed here, in memory, with the same
+functions and frozen bank as cache_optical_flow.py (nothing is written to the
+cache). Any other missing cache entry is still an error.
+
+    python evaluation.py --dataset ucfsports --checkpoint best.pth --pad-start
 """
 
 from __future__ import annotations
@@ -61,13 +88,15 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from model.model import ExplainableVidSalModel, _unwrap_model
+from model.model import _bound_gate_to_reference
 from pre_process.collate import video_saliency_collate_fn
 from pre_process.dataloader import DatasetLoader
 
@@ -115,12 +144,18 @@ VISUAL_CLUSTER_SEED = train_cfg.VISUAL_CLUSTER_SEED
 TEMPORAL_VAL_SPLIT = train_cfg.TEMPORAL_VAL_SPLIT
 
 
-def configure_dataset(dataset: str) -> None:
-    """Use ``dataset``'s validation split and caches; banks stay DHF1K (see train.py)."""
-    global DATASET, VAL_DATASET_DIR, TEMPORAL_CACHE_DIR, TEMPORAL_CLUSTER_DIR
-    global TEMPORAL_EXPECTED_CLUSTERS, TEMPORAL_VAL_SPLIT
-    train_cfg.configure_dataset(dataset)
+BANK_SOURCE = train_cfg.DEFAULT_BANK_SOURCE
+
+
+def configure_dataset(dataset: str, bank_source: str = train_cfg.DEFAULT_BANK_SOURCE) -> None:
+    """Use ``dataset``'s validation split and caches, and the banks of ``bank_source``
+    (dhf1k: the DHF1K banks; dataset: the dataset's own banks; see train.py)."""
+    global DATASET, BANK_SOURCE, VAL_DATASET_DIR, TEMPORAL_CACHE_DIR, TEMPORAL_CLUSTER_DIR
+    global TEMPORAL_EXPECTED_CLUSTERS, TEMPORAL_VAL_SPLIT, VISUAL_CLUSTER_DIR
+    train_cfg.configure_dataset(dataset, bank_source)
     DATASET = dataset
+    BANK_SOURCE = bank_source
+    VISUAL_CLUSTER_DIR = train_cfg.VISUAL_CLUSTER_DIR
     VAL_DATASET_DIR = train_cfg.dataset_path(DHF1K_VAL_DATASET_DIR, dataset)
     TEMPORAL_CACHE_DIR = train_cfg.TEMPORAL_CACHE_DIR
     TEMPORAL_CLUSTER_DIR = train_cfg.TEMPORAL_CLUSTER_DIR
@@ -131,6 +166,8 @@ def configure_dataset(dataset: str) -> None:
 # M_* are single-source stage-4 maps: name -> source in GATE_SOURCES.
 SOURCE_MAPS = {"M_vis": "visual", "M_tmp": "temporal", "M_pos": "position"}
 STAGE_MAP_CHOICES = ("final", "stage3", "stage4", *SOURCE_MAPS)
+# --coarse_map_eval: pool the final map to this stage's gate grid ("none" = off).
+COARSE_MAP_CHOICES = ("none", "stage3", "stage4")
 # Gaussian blur sigma as a fraction of the output map width (0 = no blur).
 STAGE_MAP_BLUR_SIGMA = 0.02
 _MAP_EPS = 1e-8
@@ -150,6 +187,7 @@ CHECKPOINT_DECODER_KEYS = {
     "stage3_refine_max_factor": None,
 }
 GATE_INTERVENTIONS = ("none", "uniform", "shuffle")
+STAGE3_ABLATION_POINTS = ("before_bound", "after_bound")
 
 
 def _gaussian_blur(maps: torch.Tensor, sigma_px: float) -> torch.Tensor:
@@ -198,6 +236,48 @@ def _patch_map_to_saliency(
     hi = flat.max(dim=1, keepdim=True).values
     maps = ((flat - lo) / (hi - lo).clamp_min(_MAP_EPS)).view_as(maps)
     return maps.reshape(ref.shape).to(ref.dtype)
+
+
+def coarse_final_saliency(
+    pred_out: Dict[str, Any], stage: str, blur_sigma: float = STAGE_MAP_BLUR_SIGMA
+) -> torch.Tensor:
+    """Final map pooled to ``stage``'s gate grid, then post-processed like a gate map.
+
+    saliency_map -> average pool to the gate's (h, w) -> bilinear upsample to the
+    output size -> Gaussian blur -> per-sample min-max to [0, 1]."""
+    gates = pred_out.get("stage_patch_priority_gates") or {}
+    if stage not in gates or not torch.is_tensor(gates[stage]):
+        raise KeyError(
+            f"No {stage} gate in prediction_out['stage_patch_priority_gates'] "
+            f"(available: {sorted(gates)}); its grid size is needed for pooling."
+        )
+    grid_h, grid_w = gates[stage].shape[-2:]
+    final = pred_out["saliency_map"]
+    batch, (out_h, out_w) = final.shape[0], final.shape[-2:]
+    # [B, ..., H, W] -> last frame [B, 1, H, W], as _patch_map_to_saliency does.
+    maps = final.reshape(batch, -1, out_h, out_w)[:, -1:].float()
+    pooled = F.adaptive_avg_pool2d(maps, (int(grid_h), int(grid_w)))
+    return _patch_map_to_saliency(pooled, final, blur_sigma)
+
+
+@contextmanager
+def evaluate_coarse_map(model, stage: str) -> Iterator[None]:
+    """Make the decoder return the final map pooled to ``stage``'s grid. No-op for "none"."""
+    if stage == "none":
+        yield
+        return
+    decoder = _unwrap_model(model).saliency_prediction
+    original_forward = decoder.forward
+
+    def forward_with_coarse_map(*args, **kwargs):
+        out = original_forward(*args, **kwargs)
+        return _with_replaced_map(out, coarse_final_saliency(out, stage))
+
+    decoder.forward = forward_with_coarse_map
+    try:
+        yield
+    finally:
+        del decoder.forward  # back to the class method
 
 
 # Filled while a M_vis / M_tmp / M_pos map is scored (printed and saved).
@@ -393,6 +473,29 @@ def _intervened_gate(result: Dict[str, Any], mode: str, generator) -> Dict[str, 
     return out
 
 
+def _unbounded_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The stage-3 result as it was BEFORE the bound (see model._bound_gate_to_reference).
+
+    The bound rescales the gate and every share of it by one factor per cell
+    (applied / raw), so dividing that factor out recovers the raw shares."""
+    raw = result["patch_priority_gate_raw"]
+    applied = result["patch_priority_gate"].float()
+    H, W = raw.shape[-2:]
+    inverse = raw / applied.clamp_min(1e-12)
+    out = dict(result)
+    out["patch_priority_gate"] = raw
+    out["priority_mask"] = raw.unsqueeze(1)
+    out["patch_priority_distribution"] = raw / float(H * W)
+    out["patch_priority_map"] = out["patch_priority_distribution"]
+    for key in ("source_contributions", "concept_priorities"):
+        if torch.is_tensor(result.get(key)):
+            out[key] = result[key] * inverse.unsqueeze(2).to(result[key].dtype)
+    for key in ("patch_priority_gate_raw", "refine_reference_gate",
+                "refine_log_correction", "refine_max_factor"):
+        out.pop(key, None)
+    return out
+
+
 # Filled by gate_ablation(): per stage, evidence that the intervention ran.
 GATE_ABLATION_CHECK: Dict[str, Dict[str, Any]] = {}
 
@@ -460,6 +563,8 @@ def _finish_checks(ablation: Tuple[str, ...]) -> None:
         check["ok"] = not problems
         check["problems"] = problems
         status = "OK" if not problems else "FAILED: " + "; ".join(problems)
+        if check.get("bounded_calls"):
+            status += f" | bounded stage, intervened {check['ablation_point']}"
         print(
             f"  Gate ablation check {stage}: {status} | calls={calls} | "
             f"gate std {check['gate_std_before']:.4f} -> {check['gate_std_after']:.4f} | "
@@ -470,11 +575,20 @@ def _finish_checks(ablation: Tuple[str, ...]) -> None:
 
 
 @contextmanager
-def gate_ablation(model, ablation: Tuple[str, ...], stages: Tuple[str, ...]) -> Iterator[None]:
+def gate_ablation(
+    model,
+    ablation: Tuple[str, ...],
+    stages: Tuple[str, ...],
+    stage3_point: str = "before_bound",
+) -> Iterator[None]:
     """Intervene on the gate of the given decoder stages for the duration.
 
     Every call of the stages' _source_weighted_priority is wrapped so that the
-    change can be verified afterwards (GATE_ABLATION_CHECK, printed and saved)."""
+    change can be verified afterwards (GATE_ABLATION_CHECK, printed and saved).
+    For a bounded stage 3 and stage3_point="before_bound", uniform / shuffle act
+    on stage 3's own gate and the bound is applied again afterwards."""
+    if stage3_point not in STAGE3_ABLATION_POINTS:
+        raise ValueError(f"stage3_point must be one of {STAGE3_ABLATION_POINTS}")
     GATE_ABLATION_CHECK.clear()
     if ablation == ("none",):
         yield
@@ -491,6 +605,8 @@ def gate_ablation(model, ablation: Tuple[str, ...], stages: Tuple[str, ...]) -> 
                 "cells_moved": 0.0, "max_removed_source_weight": 0.0,
                 "mask_strength": _block_mask_strength(block),
                 "seed_from_mask": bool(getattr(block, "seed_from_mask", False)),
+                "bounded_calls": 0,
+                "ablation_point": None,
             }
             if not intervene:
                 previous = block.ablated_sources
@@ -500,11 +616,28 @@ def gate_ablation(model, ablation: Tuple[str, ...], stages: Tuple[str, ...]) -> 
 
             def wrapped(*args, _original=original, _check=check, **kwargs):
                 result, token_modality = _original(*args, **kwargs)
+                bounded = "patch_priority_gate_raw" in result
+                if intervene and bounded and stage3_point == "before_bound":
+                    # Intervene on stage 3's own gate, then bound it again around
+                    # the (possibly also ablated) stage-4 gate.
+                    raw_result = _unbounded_result(result)
+                    changed_raw = _intervened_gate(raw_result, ablation[0], generator)
+                    _record_check(_check, raw_result, changed_raw, ablation)
+                    _check["bounded_calls"] += 1
+                    _check["ablation_point"] = "before_bound"
+                    changed = _bound_gate_to_reference(
+                        changed_raw, result["refine_reference_gate"], result["refine_max_factor"]
+                    )
+                    changed["gate_intervention"] = ablation[0] + "@before_bound"
+                    return changed, token_modality
                 if intervene:
                     changed = _intervened_gate(result, ablation[0], generator)
                     # Gate before the intervention, for the check. With source
                     # removal the "before" gate is already the ablated one.
                     _record_check(_check, result, changed, ablation)
+                    if bounded:
+                        _check["bounded_calls"] += 1
+                        _check["ablation_point"] = "after_bound"
                     return changed, token_modality
                 _record_check(_check, result, result, ablation)
                 return result, token_modality
@@ -532,6 +665,155 @@ def _resolve_devices() -> Tuple[torch.device, torch.device]:
     return torch.device("cpu"), torch.device("cpu")
 
 
+class PaddedStartTemporalFlowCache(train_cfg.TemporalFlowCache):
+    """TemporalFlowCache that computes padded windows missing from the cache.
+
+    Only windows with a negative window_start (padded with the first frame, see
+    DatasetLoader(pad_start=True)) are computed; every other missing entry still
+    raises. Computation reuses cache_optical_flow.py: the same frozen Bank, flow
+    estimator, camera compensation, pooling, frozen normalisation and frozen
+    nearest-medoid assignment, so a computed window equals what
+    cache_optical_flow.py would have cached for it. Raw flow is read from any
+    existing raw-pair cache or estimated in memory; nothing is written.
+    """
+
+    def __init__(self, directory: str, model, *, flow_backend: str = "auto", gpu: int = 0):
+        super().__init__(directory, model)
+        self.directory = Path(directory).expanduser().resolve()
+        self.flow_backend = flow_backend
+        self.gpu = int(gpu)
+        self._fallback = None
+        self._batch_meta: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        self.computed_windows = 0
+        cached_load = self.load_window
+
+        def load_window(index, split, video, start, augmentation="original", **kwargs):
+            try:
+                return cached_load(index, split, video, start, augmentation=augmentation, **kwargs)
+            except KeyError:
+                if int(start) >= 0 or augmentation != "original":
+                    raise
+                meta = self._batch_meta.get((str(video), int(start)))
+                if meta is None:
+                    raise
+                return self._compute_padded_window(meta, split)
+
+        self.load_window = load_window
+
+    def resolve(self, sample_metadata, rgb_batch, n_frames, *, split: str, flipped: bool = False):
+        self._batch_meta = {
+            (str(m["video_id"]), int(m["window_start"])): m for m in (sample_metadata or [])
+        }
+        try:
+            return super().resolve(sample_metadata, rgb_batch, n_frames, split=split, flipped=flipped)
+        finally:
+            self._batch_meta = {}
+
+    def _setup(self):
+        """Rebuild cache_optical_flow.py's frozen bank and flow estimator for this cache."""
+        from build_prototype_clusters import cache_optical_flow as cof
+
+        manifest = json.loads((self.directory / "manifest.json").read_text())
+        contract = manifest["contract"]
+        bank_dir = manifest.get("bank_directory")
+        if not bank_dir:
+            raise ValueError(
+                f"{self.directory}/manifest.json names no bank_directory; cannot "
+                "recompute padded windows. Rebuild the cache with cache_optical_flow.py."
+            )
+        recorded = contract["flow_config"]["estimator"]["estimator"]
+        backend = self.flow_backend
+        if backend == "auto":
+            backend = "cuda" if recorded == "farneback-cuda" else "cpu"
+        options = SimpleNamespace(
+            expected_clusters=int(contract["num_prototypes"]),
+            window_len=int(contract["window_len"]),
+            raft_weights=None,
+            flow_device=None,
+            device="cpu",
+            gpu=None,
+            farneback_backend="cuda" if backend == "cuda" else "bank",
+            cuda_device=self.gpu,
+        )
+        core, _ = cof.load_core(None)
+        bank = cof.Bank(bank_dir, core, options)
+        cof.configure_flow_backend(bank, options)
+        if bank.identity != contract["bank_identity"]:
+            raise ValueError(
+                f"Bank at {bank_dir} (identity {bank.identity[:12]}) is not the bank of "
+                f"cache {self.directory.name[:12]} (identity {contract['bank_identity'][:12]})."
+            )
+        if cof.digest(bank.flow_config) != cof.digest(contract["flow_config"]):
+            print(
+                "  NOTE: padded-window flow uses estimator "
+                f"{bank.estimator_config['estimator']!r}; the cache contract records "
+                f"{recorded!r}. Use --pad-flow-backend to match how the cache's flow was computed.",
+                flush=True,
+            )
+        if bank.window_len != int(contract["window_len"]) or bank.gaps != list(contract["flow_frame_gaps"]):
+            raise ValueError("Bank window length or flow gaps differ from the cache contract.")
+        raw = cof.RawFlowCache(bank, core, self.directory.parent.parent)
+        processed = cof.ProcessedPairs(bank, core, self.directory)
+        self._fallback = SimpleNamespace(cof=cof, core=core, bank=bank, raw=raw,
+                                         processed=processed, contract=contract)
+        print(
+            f"  Padded windows: computing flow with {bank.estimator_config['estimator']} "
+            f"(bank {bank.identity[:12]}, gaps {bank.gaps}); the cache is not modified.",
+            flush=True,
+        )
+
+    def _compute_padded_window(self, meta: Dict[str, Any], split: str) -> Dict[str, Any]:
+        if self._fallback is None:
+            self._setup()
+        fb = self._fallback
+        cof, core, bank = fb.cof, fb.core, fb.bank
+        names = [Path(str(n)).name for n in meta["frame_names"]]
+        if len(names) != bank.window_len:
+            raise ValueError("Padded window length differs from the cache window length.")
+        root = Path(meta.get("dataset_dir") or meta["dataset_root"])
+        images = root / str(meta["video_id"]) / "images"
+        paths = [images / name for name in names]  # already padded with frame 0
+        start = int(meta["window_start"])
+        fb.raw.begin_window()
+        fb.processed.begin_window()
+        # Same steps as cache_optical_flow.process_window, on the padded frame list.
+        canvases = cof.prepare_canvases(paths, 0, bank, core)
+        prepared = cof.prepare_pairs(paths, 0, bank, core, fb.raw, canvases)
+        summaries, pairs = [], []
+        for gap, forward, backward, raw_key, raw_path in prepared:
+            payload, _ = fb.processed.get(forward, backward, raw_key, raw_path, gap, "original")
+            summaries.append(cof.pool_pair(payload, bank, core))
+            pairs.append(dict(
+                gap=int(gap), previous_index=start + bank.window_len - 1 - int(gap),
+                target_index=start + bank.window_len - 1,
+                previous_name=names[-1 - int(gap)], target_name=names[-1],
+                raw_pair_key=raw_key, raw_path=None, processed_path=None,
+            ))
+        arrays = cof.merge_pairs(summaries, bank)
+        labels, distances, assignment_valid = cof.assign_frozen(arrays, bank, core)
+        arrays.update(
+            cluster_ids=labels,
+            cluster_distances=distances,
+            assignment_valid=assignment_valid,
+            temporal_train_mask=assignment_valid & arrays["flow_valid"],
+        )
+        arrays["metadata"] = dict(
+            schema=cof.SCHEMA, cache_key=None, bank_identity=bank.identity,
+            namespace=fb.contract["namespace"], split=split, video=str(meta["video_id"]),
+            window_start=start, window_len=bank.window_len,
+            target_index=start + bank.window_len - 1, target_name=names[-1],
+            flow_frame_gaps=bank.gaps, augmentation="original",
+            grid_hw=list(bank.grid), patch_size=list(bank.patch), canvas_hw=list(bank.canvas),
+            row_major_patches=True, pairs=pairs,
+            assignment_source="frozen_role_routed_nearest_medoid",
+            encoder_input_components=bank.components, flow_units="canvas pixels/frame",
+            assignment_invalid_label=-1, learned_embeddings_cached=False, dense_saved=False,
+            computed_at_evaluation=True, padded_frames=max(0, -start),
+        )
+        self.computed_windows += 1
+        return arrays
+
+
 def get_model_kwargs() -> Dict[str, Any]:
     """Same architecture configuration path as train.py main()."""
     return train_cfg.get_model_kwargs(
@@ -545,6 +827,7 @@ def get_model_kwargs() -> Dict[str, Any]:
         temporal_expected_clusters=TEMPORAL_EXPECTED_CLUSTERS,
         temporal_loss_weights=TEMPORAL_LOSS_WEIGHTS,
         window_len=WINDOW_LEN,
+        stage4_num_concepts=train_cfg.resolve_stage4_num_concepts(VISUAL_CLUSTER_DIR),
     )
 
 
@@ -566,16 +849,17 @@ def build_model(
     )
 
 
-def build_val_loader() -> Tuple[DataLoader, DatasetLoader]:
+def build_val_loader(pad_start: bool = False) -> Tuple[DataLoader, DatasetLoader]:
     need_metadata = (
         train_cfg.USE_CACHED_BACKBONE_FEATURES or TEMPORAL_CONCEPTS_ON
     )
     val_dataset = DatasetLoader(
         VAL_DATASET_DIR,
         window_len=WINDOW_LEN,
-        stride=1,
+        stride=32,
         random_train_sampling=False,
         return_sample_metadata=need_metadata,
+        pad_start=pad_start,
     )
 
     loader_kwargs = {
@@ -604,19 +888,36 @@ def evaluate_checkpoint(
     stage_map_eval: str = "final",
     ablation: Tuple[str, ...] = ("none",),
     ablation_stages: Tuple[str, ...] = ("stage4",),
+    bank_source_arg: Optional[str] = None,
     stage3_refine_override: Optional[str] = None,
+    pad_start: bool = False,
+    pad_flow_backend: str = "auto",
+    stage3_ablation_point: str = "before_bound",
+    coarse_map_eval: str = "none",
 ) -> Dict[str, Any]:
     if stage_map_eval not in STAGE_MAP_CHOICES:
         raise ValueError(f"stage_map_eval must be one of {STAGE_MAP_CHOICES}")
+    if coarse_map_eval not in COARSE_MAP_CHOICES:
+        raise ValueError(f"coarse_map_eval must be one of {COARSE_MAP_CHOICES}")
+    if coarse_map_eval != "none" and stage_map_eval != "final":
+        raise ValueError("--coarse_map_eval pools the final map; use it with --stage_map_eval final.")
     if stage_map_eval in SOURCE_MAPS and ablation != ("none",):
         raise ValueError(f"--stage_map_eval {stage_map_eval} cannot be combined with --gate_ablation.")
     SOURCE_MAP_CHECK.clear()
     train_cfg.set_seed(SEED)
-    run_name = stage_map_eval
+    run_name = stage_map_eval if coarse_map_eval == "none" else f"coarse-final@{coarse_map_eval}"
     if ablation != ("none",):
         run_name += f"__ablate-{'+'.join(ablation)}@{'+'.join(ablation_stages)}"
     if stage3_refine_override is not None:
         run_name += f"__refine-{stage3_refine_override}"
+    if (
+        stage3_ablation_point != "before_bound"
+        and ablation[0] in ("uniform", "shuffle")
+        and "stage3" in ablation_stages
+    ):
+        run_name += f"__stage3-{stage3_ablation_point}"
+    if pad_start:
+        run_name += "__padstart"
     output_dir = (
         OUTPUT_DIR if run_name == "final" else os.path.join(OUTPUT_DIR, run_name)
     )
@@ -639,6 +940,25 @@ def evaluate_checkpoint(
     )
 
     checkpoint = train_cfg._read_checkpoint(checkpoint_path)
+    # Build the model on the banks the checkpoint was trained with, unless the
+    # user chose --bank-source explicitly.
+    ckpt_bank_source = checkpoint.get("bank_source", "dhf1k")
+    if bank_source_arg is None and ckpt_bank_source != BANK_SOURCE:
+        print(
+            f"Using the checkpoint's cluster banks: --bank-source {ckpt_bank_source} "
+            f"(trained with them)."
+        )
+        configure_dataset(DATASET, ckpt_bank_source)
+    elif bank_source_arg is not None and bank_source_arg != ckpt_bank_source:
+        print(
+            f"WARNING: checkpoint was trained with --bank-source {ckpt_bank_source}; "
+            f"evaluating with --bank-source {bank_source_arg}. Bank-tied prototypes "
+            "will not match unless that is intended."
+        )
+    print(
+        f"Cluster banks | bank_source={BANK_SOURCE} | visual={VISUAL_CLUSTER_DIR} | "
+        f"temporal={TEMPORAL_CLUSTER_DIR}"
+    )
     trained_on = checkpoint.get("dataset")
     if trained_on is not None and trained_on != DATASET:
         print(
@@ -673,11 +993,15 @@ def evaluate_checkpoint(
     model = build_model(
         backbone_device, head_device, model_kwargs=model_kwargs
     )
-    temporal_cache = (
-        train_cfg.TemporalFlowCache(model_kwargs["temporal_cache_dir"], model)
-        if TEMPORAL_CONCEPTS_ON
-        else None
-    )
+    if not TEMPORAL_CONCEPTS_ON:
+        temporal_cache = None
+    elif pad_start:
+        temporal_cache = PaddedStartTemporalFlowCache(
+            model_kwargs["temporal_cache_dir"], model,
+            flow_backend=pad_flow_backend, gpu=EVALUATION_GPU_ID,
+        )
+    else:
+        temporal_cache = train_cfg.TemporalFlowCache(model_kwargs["temporal_cache_dir"], model)
 
     # Same pre-batch bank checks as train.py.
     train_cfg._verify_stage4_patch_cluster_bank(model)
@@ -690,7 +1014,13 @@ def evaluate_checkpoint(
         checkpoint_path=checkpoint_path,
     )
     print(f"Evaluating with top_k={model.concept_creations['stage4'].top_k}")
-    if stage_map_eval == "final":
+    if coarse_map_eval != "none":
+        print(
+            f"Scoring: final predicted saliency map pooled to the {coarse_map_eval} gate grid "
+            f"(last frame, average pool, bilinear upsample, "
+            f"Gaussian blur sigma={STAGE_MAP_BLUR_SIGMA:g} x width, min-max)"
+        )
+    elif stage_map_eval == "final":
         print("Scoring: final predicted saliency map")
     else:
         what = (
@@ -708,7 +1038,12 @@ def evaluate_checkpoint(
         )
         print(f"Gate ablation at {', '.join(ablation_stages)}: {what}")
 
-    val_loader, val_dataset = build_val_loader()
+    val_loader, val_dataset = build_val_loader(pad_start=pad_start)
+    padded_windows = sum(1 for _, start in val_dataset.windows if start < 0)
+    print(
+        f"Frames scored: {'every frame (padded start, TMFI-Net protocol)' if pad_start else 'from frame ' + str(WINDOW_LEN) + ' on'} | "
+        f"{padded_windows} padded windows"
+    )
     print(
         f"Val: {len(val_dataset)} windows ({VAL_DATASET_DIR}) | "
         f"window_len={WINDOW_LEN} | batch_size={BATCH_SIZE} | "
@@ -720,8 +1055,12 @@ def evaluate_checkpoint(
     original_map_interval = train_cfg.MAP_SAVE_INTERVAL
     train_cfg.MAP_SAVE_INTERVAL = MAP_SAVE_INTERVAL
     try:
-        with gate_ablation(model, ablation, ablation_stages), evaluate_stage_map(
+        with gate_ablation(
+            model, ablation, ablation_stages, stage3_point=stage3_ablation_point
+        ), evaluate_stage_map(
             model, stage_map_eval
+        ), evaluate_coarse_map(
+            model, coarse_map_eval
         ):
             val_loss, val_metrics, _ = train_cfg.validate_one_epoch(
                 model,
@@ -743,6 +1082,11 @@ def evaluate_checkpoint(
         "temporal_val_split": TEMPORAL_VAL_SPLIT,
         "num_samples": len(val_dataset),
         "num_windows": len(val_dataset),
+        "pad_start": pad_start,
+        "padded_windows": padded_windows,
+        "padded_windows_flow_computed": (
+            getattr(temporal_cache, "computed_windows", 0) if temporal_cache is not None else 0
+        ),
         "window_len": WINDOW_LEN,
         "batch_size": BATCH_SIZE,
         "backbone_device": str(backbone_device),
@@ -750,13 +1094,26 @@ def evaluate_checkpoint(
         "temporal_concepts_on": TEMPORAL_CONCEPTS_ON,
         "decoder_config": decoder_config,
         "stage_map_eval": stage_map_eval,
+        "coarse_map_eval": coarse_map_eval,
         "gate_ablation": list(ablation),
         "ablation_stages": list(ablation_stages) if ablation != ("none",) else [],
+        "stage3_refine_max_factor_applied": model.stage3_refine_max_factor,
+        "stage3_ablation_point": (
+            stage3_ablation_point
+            if model.stage3_refine_max_factor is not None
+            and "stage3" in ablation_stages
+            and ablation[0] in ("uniform", "shuffle")
+            else None
+        ),
         "gate_ablation_check": GATE_ABLATION_CHECK or None,
         "source_map_check": dict(SOURCE_MAP_CHECK) or None,
         "stage_map_postprocess": (
-            None if stage_map_eval == "final" else {
+            None if stage_map_eval == "final" and coarse_map_eval == "none" else {
                 "frame": "last",
+                "pool": (
+                    f"final map average-pooled to the {coarse_map_eval} gate grid"
+                    if coarse_map_eval != "none" else None
+                ),
                 "upsample": "bilinear",
                 "blur_sigma_fraction_of_width": STAGE_MAP_BLUR_SIGMA,
                 "normalise": "per-sample min-max to [0, 1]",
@@ -780,10 +1137,12 @@ def evaluate_checkpoint(
             "  Val metrics   | "
             f"CC: {val_metrics['CC']:.4f} | "
             f"SIM: {val_metrics['SIM']:.4f} | "
-            # f"AUC: {val_metrics['AUC']:.4f} | "
+            f"AUC: {val_metrics['AUC']:.4f} | "
             # f"sAUC: {val_metrics['sAUC']:.4f} | "
             f"NSS: {val_metrics['NSS']:.4f}"
         )
+    if pad_start and temporal_cache is not None:
+        print(f"  Padded windows with flow computed here: {temporal_cache.computed_windows}")
     print(f"  Saved results: {results_path}")
 
     return results
@@ -802,6 +1161,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--bank-source",
+        choices=train_cfg.BANK_SOURCES,
+        default="dataset",
+        help=(
+            "Cluster banks for the model: dhf1k or the dataset's own. Default: the "
+            "banks recorded in the checkpoint (dhf1k for older checkpoints)."
+        ),
+    )
+    parser.add_argument(
         "--checkpoint",
         default=CHECKPOINT_PATH,
         help=f"Checkpoint to evaluate. Default: {CHECKPOINT_PATH}",
@@ -813,6 +1181,14 @@ def parse_args() -> argparse.Namespace:
         help="Which map to score: the final prediction, the post-processed "
              "stage3 / stage4 gate map, or one source's stage-4 priority map "
              "M_vis / M_tmp / M_pos (default: final).",
+    )
+    parser.add_argument(
+        "--coarse_map_eval",
+        choices=COARSE_MAP_CHOICES,
+        default="none",
+        help="Resolution control: score the final map average-pooled to the "
+             "stage3 / stage4 gate grid (7 x 12 at stage 4) and post-processed "
+             "like a gate map. Use with --stage_map_eval final (default: none).",
     )
     parser.add_argument(
         "--gate_ablation",
@@ -828,6 +1204,33 @@ def parse_args() -> argparse.Namespace:
         help="Decoder stages the ablation applies to (default: stage4).",
     )
     parser.add_argument(
+        "--pad-start",
+        action="store_true",
+        help=(
+            "Score every frame like TMFI-Net: windows may start before frame 0, "
+            "padded with the first frame; their optical flow is computed here."
+        ),
+    )
+    parser.add_argument(
+        "--pad-flow-backend",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help=(
+            "Flow estimator for padded windows. auto: CUDA Farneback if the cache "
+            "records it, else the bank's CPU estimator."
+        ),
+    )
+    parser.add_argument(
+        "--stage3_ablation_point",
+        choices=STAGE3_ABLATION_POINTS,
+        default="before_bound",
+        help=(
+            "With the bounded stage-3 refinement on: apply stage-3 uniform/shuffle "
+            "to stage 3's own gate before the bound (default; the bound is applied "
+            "again), or to the applied gate after it."
+        ),
+    )
+    parser.add_argument(
         "--stage3_refine_max_factor",
         default=None,
         help="Override the checkpoint's stage3_refine_max_factor at test time "
@@ -838,13 +1241,18 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    configure_dataset(args.dataset)
+    configure_dataset(args.dataset, args.bank_source or train_cfg.DEFAULT_BANK_SOURCE)
     evaluate_checkpoint(
         args.checkpoint,
+        bank_source_arg=args.bank_source,
         stage_map_eval=args.stage_map_eval,
         ablation=args.gate_ablation,
         ablation_stages=args.ablation_stages,
         stage3_refine_override=args.stage3_refine_max_factor,
+        pad_start=args.pad_start,
+        pad_flow_backend=args.pad_flow_backend,
+        stage3_ablation_point=args.stage3_ablation_point,
+        coarse_map_eval=args.coarse_map_eval,
     )
 
 

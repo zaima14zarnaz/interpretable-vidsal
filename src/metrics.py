@@ -8,6 +8,7 @@ Pseudo-fixation fallback from density maps is debug-only and must be
 explicitly enabled via ``allow_pseudo_fixations=True``.
 
 OpenCV is used for TMFI-Net-compatible prediction resizing and post-blur.
+``BLUR_PREDICTIONS`` applies that blur to every metric (CC, SIM, NSS, AUC).
 """
 
 from typing import Any, Dict, Optional, Tuple
@@ -18,6 +19,11 @@ import torch
 import torch.nn.functional as F
 
 _TMFI_BLUR_KERNEL_SIZE = 11
+# One switch for every metric: after resizing to the ground-truth size, blur the
+# prediction with TMFI-Net's 11x11 Gaussian (utils1.blur) before CC, SIM, NSS and
+# AUC-Judd. True: all metrics see the same blurred map (TMFI-Net protocol).
+# False: no metric blurs (DHF1K MATLAB protocol). Previously only NSS blurred.
+BLUR_PREDICTIONS = True
 
 
 def _to_float_tensor(x: torch.Tensor) -> torch.Tensor:
@@ -114,7 +120,7 @@ def _tmfi_resize_and_blur_pred(
     """
     if pred_hw.shape != (target_h, target_w):
         pred_hw = cv2.resize(pred_hw, (target_w, target_h))
-    return _tmfi_gaussian_blur(pred_hw)
+    return _tmfi_gaussian_blur(pred_hw) if BLUR_PREDICTIONS else pred_hw
 
 
 def resize_pred_to_target(
@@ -373,7 +379,8 @@ def _dh1k_resize_pred_bhw(
     target_h: int,
     target_w: int,
 ) -> torch.Tensor:
-    """Resize prediction to GT size without post-blur (DHF1K ``imresize`` path)."""
+    """Resize prediction to GT size (DHF1K ``imresize`` path), then apply the
+    shared TMFI-Net Gaussian blur when ``BLUR_PREDICTIONS`` is True."""
     device = pred_bhw.device
     dtype = pred_bhw.dtype
     resized_preds = []
@@ -381,6 +388,8 @@ def _dh1k_resize_pred_bhw(
         pred_np = pred_bhw[batch_idx].detach().cpu().numpy()
         if pred_np.shape != (target_h, target_w):
             pred_np = cv2.resize(pred_np, (target_w, target_h))
+        if BLUR_PREDICTIONS:
+            pred_np = _tmfi_gaussian_blur(pred_np)
         resized_preds.append(torch.from_numpy(pred_np))
     return torch.stack(resized_preds, dim=0).to(device=device, dtype=dtype)
 
@@ -450,8 +459,9 @@ def cc_score(
     blur on predictions, and population std.
 
     With ``dh1k_exact=True``: matches DHF1K ``code_for_Metrics/CC.m`` — resize
-    prediction to GT size without blur, ``im2double`` scaling, MATLAB ``std``,
-    and ``corr2``-equivalent correlation.
+    prediction to GT size, ``im2double`` scaling, MATLAB ``std``, and
+    ``corr2``-equivalent correlation. The prediction is blurred after resizing
+    when ``BLUR_PREDICTIONS`` is True (same blur as NSS and SIM).
     """
     if dh1k_exact:
         gt = _prepare_dh1k_map_bhw(target_density)
@@ -502,8 +512,9 @@ def sim_score(
     blur on predictions, and batch-averaged histogram intersection.
 
     With ``dh1k_exact=True``: matches DHF1K ``code_for_Metrics/similarity.m`` —
-    resize without blur, ``im2double`` scaling, min-max + sum normalization with
-    all-zero map skipping, and ``sum(min(map1, map2))``.
+    resize, ``im2double`` scaling, min-max + sum normalization with all-zero map
+    skipping, and ``sum(min(map1, map2))``. The prediction is blurred after
+    resizing when ``BLUR_PREDICTIONS`` is True (same blur as CC and NSS).
     """
     del eps
 
@@ -670,7 +681,8 @@ def auc_judd_score(
     """
     AUC-Judd matching DHF1K ``code_for_Metrics/AUC_Judd.m``.
 
-    Resizes the prediction to the fixation-map size (no blur), optionally
+    Resizes the prediction to the fixation-map size (blurred when
+    ``BLUR_PREDICTIONS`` is True, like the other metrics), optionally
     jitters saliency values, min-max normalizes, sweeps fixation-derived
     thresholds, and returns ``trapz(fp, tp)``.
 
@@ -888,8 +900,9 @@ def compute_saliency_metrics(
     allow_pseudo_fixations=True.
 
     Set ``dh1k_exact=True`` to evaluate CC/SIM with DHF1K MATLAB-compatible
-    preprocessing (no prediction blur). AUC always follows
-    ``code_for_Metrics/AUC_Judd.m``.
+    preprocessing. AUC always follows ``code_for_Metrics/AUC_Judd.m``.
+    Every metric resizes the prediction to the ground-truth size and, when
+    ``BLUR_PREDICTIONS`` is True, blurs it with the same 11x11 Gaussian.
     """
     out = {
         "CC": cc_score(pred, target_density, dh1k_exact=dh1k_exact),
@@ -900,12 +913,12 @@ def compute_saliency_metrics(
         fix_map = prepare_target_last_map(fixation_target)
         fix_map = (fix_map > 0).float()
 
-        # out["AUC"] = auc_judd_score(
-        #     pred,
-        #     fix_map,
-        #     fixation_threshold=0.5,
-        #     top_percent=None,
-        # )
+        out["AUC"] = auc_judd_score(
+            pred,
+            fix_map,
+            fixation_threshold=0.5,
+            top_percent=None,
+        )
         # out["sAUC"] = sauc_score(
         #     pred,
         #     fix_map,
@@ -932,12 +945,12 @@ def compute_saliency_metrics(
         top_percent=top_percent,
     ).float()
 
-    # out["AUC"] = auc_judd_score(
-    #     pred,
-    #     pseudo_fix,
-    #     fixation_threshold=0.5,
-    #     top_percent=None,
-    # )
+    out["AUC"] = auc_judd_score(
+        pred,
+        pseudo_fix,
+        fixation_threshold=0.5,
+        top_percent=None,
+    )
     # out["sAUC"] = sauc_score(
     #     pred,
     #     pseudo_fix,
@@ -953,7 +966,8 @@ class MetricAverager:
     """Running average of saliency metrics over evaluation batches."""
 
     # METRIC_KEYS = ("CC", "SIM", "AUC", "sAUC", "NSS")
-    METRIC_KEYS = ("CC", "SIM", "NSS")
+    METRIC_KEYS = ("CC", "SIM", "AUC", "NSS")
+    # METRIC_KEYS = ("CC", "SIM", "NSS")
 
     def __init__(self) -> None:
         self.reset()

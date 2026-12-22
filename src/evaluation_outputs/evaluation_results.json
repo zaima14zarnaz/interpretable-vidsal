@@ -1,11 +1,14 @@
 {
-  "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/ucfsports.pth",
-  "dataset": "ucfsports",
-  "val_dir": "/data/quantization/zaima/videosal_datasets/ucfsports/testing",
+  "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/dhf1k_finetuned.pth",
+  "dataset": "dhf1k",
+  "val_dir": "/data/quantization/zaima/videosal_datasets/dhf1k/val",
   "temporal_cluster_dir": "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters",
-  "temporal_val_split": "test",
-  "num_samples": 1526,
-  "num_windows": 1526,
+  "temporal_val_split": "val",
+  "num_samples": 1834,
+  "num_windows": 1834,
+  "pad_start": false,
+  "padded_windows": 0,
+  "padded_windows_flow_computed": 0,
   "window_len": 32,
   "batch_size": 2,
   "backbone_device": "cuda:1",
@@ -24,15 +27,17 @@
     "none"
   ],
   "ablation_stages": [],
+  "stage3_refine_max_factor_applied": null,
+  "stage3_ablation_point": null,
   "gate_ablation_check": null,
   "source_map_check": null,
   "stage_map_postprocess": null,
-  "mean_loss": 0.8478863773994265,
+  "mean_loss": 1.2446342146505511,
   "metrics": {
-    "CC": 0.6915242948421664,
-    "SIM": 0.556693822914444,
-    "NSS": 3.911839547026341
+    "CC": 0.5250244283415946,
+    "SIM": 0.4154005349149588,
+    "NSS": 3.074530040757932
   },
-  "checkpoint_epoch": 14,
-  "evaluated_at": "2026-12-16T23:41:27"
+  "checkpoint_epoch": 76,
+  "evaluated_at": "2026-12-21T13:21:52"
 }

@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Precompute frozen VideoSwin last-slice features for DHF1K / UCF Sports windows.
+"""Precompute frozen VideoSwin last-slice features for DHF1K / UCF Sports / DADA-2000 windows.
 
 Set ``dataset_name`` below to choose the dataset layout:
   dhf1k:     <root>/{train,val}/<video>/{images,...}
   ucfsports: <root>/{training,testing}/<video>/{images,fixation,maps}
+  dada2000:  <root>/{train,test}/<video>/{images,fixation,maps}
 ``--split train`` / ``--split test`` map to ``training/`` / ``testing/`` for
-ucfsports, and the on-disk folder name is what goes into the cache key, so it
-matches form_patch_clusters.py.
+ucfsports and to ``train/`` / ``test/`` for dada2000 (``training`` / ``testing``
+are accepted as aliases). The on-disk folder name is what goes into the cache
+key, so it matches form_patch_clusters.py.
+
+Videos missing any required subfolder stop the run by default. With
+``--skip-incomplete`` they are listed and moved to <root>/_incomplete/<split>/
+(reversible) before the loader is built, so the loader never sees them.
 
 Uses the independent frozen reference backbone from
 ``model.backbone_feature_cache`` (not the trainable prediction backbone).
@@ -51,7 +57,7 @@ from model.backbone_feature_cache import (
 )
 from pre_process.dataloader import DatasetLoader
 
-dataset_name = "ucfsports"  # "dhf1k"
+dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
 
 DATASETS_BASE = Path("/data/quantization/zaima/videosal_datasets")
 DEFAULT_DATASET_ROOT = DATASETS_BASE / dataset_name
@@ -72,6 +78,12 @@ SPLIT_DIRS = {
         "test": "testing",
         "testing": "testing",
     },
+    "dada2000": {
+        "train": "train",
+        "training": "train",
+        "test": "test",
+        "testing": "test",
+    },
 }
 if dataset_name not in SPLIT_DIRS:
     raise SystemExit(
@@ -82,6 +94,7 @@ FRAMES_SUBDIR = "images"
 REQUIRED_SUBDIRS = {
     "dhf1k": (FRAMES_SUBDIR,),
     "ucfsports": (FRAMES_SUBDIR, "fixation", "maps"),
+    "dada2000": (FRAMES_SUBDIR, "fixation", "maps"),
 }
 
 
@@ -103,7 +116,8 @@ def _parse_args() -> argparse.Namespace:
         choices=tuple(SPLIT_DIRS[dataset_name]),
         default="train",
         help=(
-            "Dataset split. For ucfsports, train -> training/ and test -> testing/."
+            "Dataset split. For ucfsports, train -> training/ and test -> testing/; "
+            "for dada2000, train -> train/ and test -> test/."
         ),
     )
     parser.add_argument("--window-len", type=int, default=32)
@@ -158,6 +172,14 @@ def _parse_args() -> argparse.Namespace:
         help="Recompute and overwrite existing valid entries.",
     )
     parser.add_argument(
+        "--skip-incomplete",
+        action="store_true",
+        help=(
+            "Move videos missing a required subfolder (or with an empty one) to "
+            "<root>/_incomplete/<split>/ instead of stopping."
+        ),
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
         help="After writing/loading, compare against a fresh reference forward.",
@@ -170,30 +192,55 @@ def _split_name(split: str) -> str:
     return SPLIT_DIRS[dataset_name][split]
 
 
-def _split_dir(dataset_root: Path, split: str) -> Path:
+def _split_dir(dataset_root: Path, split: str, skip_incomplete: bool = False) -> Path:
     path = dataset_root.expanduser().resolve() / _split_name(split)
     if not path.is_dir():
         raise FileNotFoundError(f"Split directory not found: {path}")
-    _check_video_layout(path)
+    _check_video_layout(path, skip_incomplete=skip_incomplete)
     return path
 
 
-def _check_video_layout(split_dir: Path) -> None:
-    """Fail early if any video folder lacks the expected subfolders."""
+def _missing_subdirs(video: Path, required) -> list[str]:
+    """Required subfolders that are absent or contain no files."""
+    missing = []
+    for s in required:
+        d = video / s
+        if not d.is_dir() or not any(f.is_file() for f in d.iterdir()):
+            missing.append(s)
+    return missing
+
+
+def _check_video_layout(split_dir: Path, skip_incomplete: bool = False) -> None:
+    """Fail early if any video folder lacks the expected subfolders.
+
+    With skip_incomplete, move such videos to <root>/_incomplete/<split>/ instead.
+    """
     videos = sorted(p for p in split_dir.iterdir() if p.is_dir())
     if not videos:
         raise FileNotFoundError(f"No video folders found in {split_dir}")
     required = REQUIRED_SUBDIRS[dataset_name]
-    bad = [
-        f"{v.name} (missing {', '.join(s for s in required if not (v / s).is_dir())})"
-        for v in videos
-        if not all((v / s).is_dir() for s in required)
-    ]
+    incomplete = [(v, _missing_subdirs(v, required)) for v in videos]
+    incomplete = [(v, m) for v, m in incomplete if m]
+    bad = [f"{v.name} (missing or empty {', '.join(m)})" for v, m in incomplete]
+    if bad and skip_incomplete:
+        dest_root = split_dir.parent / "_incomplete" / split_dir.name
+        dest_root.mkdir(parents=True, exist_ok=True)
+        for v, _ in incomplete:
+            v.rename(dest_root / v.name)
+        print(
+            f"Moved {len(bad)}/{len(videos)} incomplete videos from {split_dir} to "
+            f"{dest_root}: " + "; ".join(bad[:10]) + (" ..." if len(bad) > 10 else ""),
+            flush=True,
+        )
+        if len(bad) == len(videos):
+            raise FileNotFoundError(f"No complete video folders left in {split_dir}")
+        return
     if bad:
         shown = "; ".join(bad[:5]) + (f"; ... {len(bad) - 5} more" if len(bad) > 5 else "")
         raise FileNotFoundError(
             f"{len(bad)}/{len(videos)} videos in {split_dir} do not match the "
-            f"<video>/{{{','.join(required)}}} layout: {shown}"
+            f"<video>/{{{','.join(required)}}} layout: {shown}. "
+            f"Rerun with --skip-incomplete to set them aside."
         )
 
 
@@ -204,8 +251,9 @@ def main() -> None:
     if args.batch_size < 1:
         raise SystemExit("batch-size must be >= 1")
 
-    split_dir = _split_dir(args.dataset_root, args.split)
-    # Cache keys use the on-disk folder name ("training" for ucfsports), the
+    split_dir = _split_dir(args.dataset_root, args.split, skip_incomplete=args.skip_incomplete)
+    # Cache keys use the on-disk folder name ("training" for ucfsports,
+    # "train" for dada2000), the
     # same string form_patch_clusters.py passes, so entries are shared.
     split = _split_name(args.split)
     dataset = DatasetLoader(
