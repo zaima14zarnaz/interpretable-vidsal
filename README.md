@@ -17,6 +17,10 @@ Given a window of 32 RGB frames, the model predicts the saliency map of the last
 
 ## How it works
 
+![Model architecture: a video window is encoded into appearance and motion features, matched to visual and temporal prototypes, scored to form a gate for each decoder stage, and decoded into a saliency map with an explanation report](model_arch.png)
+
+*Model architecture. Labels E1 to E4 mark the parts that feed the explanation report.*
+
 1. **Backbone.** A Video Swin-S network, pretrained on Kinetics-400, extracts features at four stages.
 2. **Concept matching.** Each patch of the last frame is matched to its top 3 prototypes:
    - **Visual concepts** come from clusters of patches with similar appearance.
