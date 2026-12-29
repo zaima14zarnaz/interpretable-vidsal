@@ -17,6 +17,10 @@ Given a window of 32 RGB frames, the model predicts the saliency map of the last
 
 ## How it works
 
+![Model architecture: a video window is encoded into appearance and motion features, matched to visual and temporal prototypes, scored to form a gate for each decoder stage, and decoded into a saliency map with an explanation report](model_arch.png)
+
+*Model architecture. Labels E1 to E4 mark the parts that feed the explanation report.*
+
 1. **Backbone.** A Video Swin-S network, pretrained on Kinetics-400, extracts features at four stages.
 2. **Concept matching.** Each patch of the last frame is matched to its top 3 prototypes:
    - **Visual concepts** come from clusters of patches with similar appearance.
@@ -200,12 +204,6 @@ This reports CC, SIM and NSS (higher is better for all three) and saves results 
 - `--bank-source` defaults to `dataset` here but to `dhf1k` in `train.py`. For a UCF Sports model trained with the DHF1K banks, pass `--bank-source dhf1k`.
 - `--pad-start` also scores the first 31 frames of each video, by padding with copies of the first frame.
 
-Related scripts:
-
-- `find_best_ckpt.py` evaluates every checkpoint in a folder and writes a CSV.
-- `inference.py` saves predicted maps for the DHF1K test videos.
-
-Both take their paths from constants at the top of the file.
 
 ## Ablations and interpretability experiments
 
@@ -223,15 +221,6 @@ Add `--dataset` and `--checkpoint` to each command.
 
 Further experiments are in `src/interpretability_exp/`:
 
-| Folder | Topic |
-|---|---|
-| `exp1_proj_fidelity` | Replacing prototypes with real, random or empty ones |
-| `exp2a_visual_gallery` | Galleries of the patches that activate each prototype |
-| `exp2b_prototype_consistency` | Whether similar patches activate the same prototypes |
-| `exp2c_contextual_prot_consistency` | How a prototype's saliency changes with its surroundings |
-| `exp3_prototype_deletion` | Effect of deleting prototypes on the prediction |
-| `exp4_expl_report` | Explanation reports for individual predictions |
-
 ## Results
 
 Recorded on 18 December 2026:
@@ -248,33 +237,3 @@ Recorded on 18 December 2026:
 - On DHF1K, randomly shuffling the stage-4 gate lowers CC by 78%, while shuffling the stage-3 gate lowers it by 3%. The prediction therefore depends mainly on the stage used for explanations.
 - Removing the temporal concepts has little effect on accuracy: about 1% on every metric on UCF Sports.
 
-Full tables, design decisions and open issues are in [src/project_progress_logs.md](src/project_progress_logs.md).
-
-## Repository layout
-
-```text
-src/
-├── train.py                     training
-├── evaluation.py                evaluation and test-time ablations
-├── inference.py                 saves predicted maps
-├── find_best_ckpt.py            evaluates a folder of checkpoints
-├── metrics.py                   saliency metrics
-├── model/                       model, losses, backbones, backbone feature cache
-├── pre_process/                 data loading and batching
-├── dataset/                     frame extraction and split preparation
-├── build_prototype_clusters/    concept banks, caches and cluster viewers
-├── ablations/                   ablation scripts
-├── interpretability_exp/        interpretability experiments
-├── model_old/                   earlier model code, kept for reference
-├── run_cmnds.txt                example commands
-└── project_progress_logs.md     research log
-```
-
-Training outputs, evaluation outputs, comparison baselines and `.pth` weights are excluded by `.gitignore`.
-
-## Troubleshooting
-
-- **`Expected N fixed temporal clusters, found M`:** set `--temporal-expected-clusters` to `num_prototypes` from the manifest of the bank the cache was built with. The default in `train.py` (1,048) fits the RAFT-small bank, but the default bank folder is Farneback (1,034), so pass the bank, cache and count together.
-- **The cache and bank do not match:** rebuild the cache with `--bank-dir` set to your bank, or convert it with `reassign_temporal_cache.py`.
-- **A training window is missing from the cache:** `--train-start-stride` must match the `--stride` used to build the caches.
-- **CUDA out of memory:** check `nvidia-smi` for other jobs on the GPU first. If the GPU is free, lower `MICRO_BATCH_SIZE` in `train.py`.
