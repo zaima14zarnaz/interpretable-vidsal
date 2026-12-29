@@ -11,6 +11,7 @@ Given a window of 32 RGB frames, the model predicts the saliency map of the last
 - [Building the concept banks and caches](#building-the-concept-banks-and-caches)
 - [Training](#training)
 - [Evaluation](#evaluation)
+- [Interpretation Report Generation](#interpretation-report-generation)
 - [Ablations and interpretability experiments](#ablations-and-interpretability-experiments)
 - [Results](#results)
 - [Repository layout](#repository-layout)
@@ -229,6 +230,42 @@ This reports CC, SIM and NSS (higher is better for all three) and saves results 
 - `--bank-source` defaults to `dataset` here but to `dhf1k` in `train.py`. For a UCF Sports model trained with the DHF1K banks, pass `--bank-source dhf1k`.
 - `--pad-start` also scores the first 31 frames of each video, by padding with copies of the first frame.
 
+
+## Interpretation Report Generation
+
+The report shows, for each salient patch in a frame, the concepts that made it salient, with matching example patches from other videos.
+
+**1. Build the prototype graphs** (once per checkpoint). Set `CHECKPOINT_PATH`, `DATASET_ROOTS`, `OUTPUT_DIR` and `TEMPORAL_OUTPUT_DIR` at the top of `generate_prot_graph.py`, keep `ACTION = "extract"`, then run:
+
+```bash
+cd src/interpretability_exp/exp4_expl_report/prot_graphs
+python generate_prot_graph.py
+```
+
+**2. Generate a report** for one frame, using the same checkpoint:
+
+```bash
+cd ../report_builder
+python explanation_report.py \
+  --video-id 020 --frame-name 0032.png \
+  --dataset-dir "$DHF1K_ROOT/train" \
+  --checkpoint /path/to/checkpoint.pth \
+  --prototype-graph-dir /path/to/visual_prototypes \
+  --temporal-graph-dir /path/to/temporal_prototypes \
+  --temporal-cluster-script ../../../build_prototype_clusters/form_temporal_clusters.py \
+  --query-patch-count 5 \
+  --device cuda:0 --llm-device cuda:0
+```
+
+Pattern descriptions are written by a local Qwen3.5-9B model, which needs about 19 GB of GPU memory and `pip install accelerate`. Add `--prepare-only` to skip them. The report is saved to `pattern_report_outputs/<video>_<frame>/`; an existing report is never overwritten.
+
+**3. View the report:**
+
+```bash
+python explanation_report.py --view-only --output pattern_report_outputs/020_0032.png
+```
+
+This opens `http://127.0.0.1:8765/report.html`. On a remote server, first run `ssh -N -L 8765:127.0.0.1:8765 user@server` on your own computer.
 
 ## Ablations and interpretability experiments
 
