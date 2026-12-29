@@ -5,6 +5,7 @@ A video saliency model that predicts where people look in a video and shows whic
 Given a window of 32 RGB frames, the model predicts the saliency map of the last frame. The prediction is routed through a set of learned prototypes, each tied to a fixed cluster of real training patches. A salient region can therefore be traced back to the prototypes it matched, and to example patches of those prototypes.
 
 - [How it works](#how-it-works)
+- [Model Prediction Interpretations](#model-prediction-interpretations)
 - [Setup](#setup)
 - [Data](#data)
 - [Building the concept banks and caches](#building-the-concept-banks-and-caches)
@@ -32,6 +33,30 @@ Given a window of 32 RGB frames, the model predicts the saliency map of the last
 5. **Decoding.** A coarse-to-fine decoder produces the final map. With the default `MASK_ONLY_DECODER = True`, the gates are the only route from the backbone to the prediction.
 
 Stage 4 is a 7 × 12 grid of patches and is the stage used for explanations. During fine-tuning, stage 3 (14 × 24) is limited to refining stage 4: it can change a cell by at most a factor of 2. This keeps the prediction dependent on the stage that is explained.
+
+## Model Prediction Interpretations
+
+For a chosen frame, the interpretable report explains why the model marked certain patches as salient. Each salient patch gets a figure like this one:
+
+![Explanation of one salient patch, a boy's forehead: 79% of its score comes from the visual concept "High Contrast, Textured, Diagonal Boundary", 12% from "Human Skin Texture", 5% from its position in the frame and 4% from everything else](report.png)
+
+*Explanation of one salient patch (black box). The concept names are written by a vision-language model from example patches.*
+
+How to read it:
+
+- **Summary sentence.** Names the concept that contributes most, and says whether it stands out more or less here than it would alone. This compares the concept's priority with and without its contextual score.
+- **Outlines on the frame.** Show where each concept appears in the frame. The green outline shows where the model tends to look in any video.
+- **Concept cards.** "Looks like" compares the patch with training patches of the same prototype. When a temporal concept is among the largest contributors, its card shows similar motion instead.
+- **Position card.** Shows the learned position prior, with the patch marked on it.
+- **Bars.** Show how much of the patch's score comes from each concept or from position. With "Everything else", they add up to 100%.
+
+In this example, the patch is salient mainly because of its appearance: the two visual concepts make up 91% of its score, position adds 5%, and temporal concepts add only 1%.
+
+Below this figure, the report also compares the patch with a similar one that ranks lower, and gives the exact numbers in a collapsible section.
+
+The score explained here is the patch's stage-4 gate, so explanations are at the level of 7 × 12 regions, not pixels. Later decoder stages refine the final map, and the report flags patches that stage 4 alone does not rank among the most salient.
+
+The report code is in `src/interpretability_exp/exp4_expl_report/report_builder/`, and the main script is `explanation_report.py`.
 
 ## Setup
 
