@@ -115,8 +115,8 @@ except ImportError:  # pragma: no cover - optional progress display
 # SETTINGS: edit here, then run the script.
 ACTION = "extract"  # extract | cache_similarity | view | serve | export_edges | temporal_graph | selftest
 SCRIPT_DIR = Path(__file__).resolve().parent
-# prot_graphs/ -> exp4_expl_report/ -> interpretability_exp/ -> src/
-SRC_DIR = SCRIPT_DIR.parents[2]
+# prot_graphs/ -> interpretations/ -> src/
+SRC_DIR = SCRIPT_DIR.parents[1]
 EVALUATION_FILE = SRC_DIR / "evaluation.py"
 CHECKPOINT_PATH = "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/best_dhf1k_interpretable.pth"  # None -> evaluation.py CHECKPOINT_PATH; or set a specific checkpoint.
 DATASET_ROOTS = "/data/quantization/zaima/videosal_datasets/dhf1k/train"

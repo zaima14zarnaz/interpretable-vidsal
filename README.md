@@ -12,10 +12,8 @@ Given a window of 32 RGB frames, the model predicts the saliency map of the last
 - [Training](#training)
 - [Evaluation](#evaluation)
 - [Interpretation Report Generation](#interpretation-report-generation)
-- [Ablations and interpretability experiments](#ablations-and-interpretability-experiments)
+- [Ablations](#ablations)
 - [Results](#results)
-- [Repository layout](#repository-layout)
-- [Troubleshooting](#troubleshooting)
 
 ## How it works
 
@@ -57,7 +55,7 @@ Below this figure, the report also compares the patch with a similar one that ra
 
 The score explained here is the patch's stage-4 gate, so explanations are at the level of 7 × 12 regions, not pixels. Later decoder stages refine the final map, and the report flags patches that stage 4 alone does not rank among the most salient.
 
-The report code is in `src/interpretability_exp/exp4_expl_report/report_builder/`, and the main script is `explanation_report.py`.
+The report code is in `src/interpretations/`. The main script is `report_builder/explanation_report.py`; see [Interpretation Report Generation](#interpretation-report-generation) for how to run it.
 
 ## Setup
 
@@ -238,7 +236,7 @@ The report shows, for each salient patch in a frame, the concepts that made it s
 **1. Build the prototype graphs** (once per checkpoint). Set `CHECKPOINT_PATH`, `DATASET_ROOTS`, `OUTPUT_DIR` and `TEMPORAL_OUTPUT_DIR` at the top of `generate_prot_graph.py`, keep `ACTION = "extract"`, then run:
 
 ```bash
-cd src/interpretability_exp/exp4_expl_report/prot_graphs
+cd src/interpretations/prot_graphs
 python generate_prot_graph.py
 ```
 
@@ -252,7 +250,7 @@ python explanation_report.py \
   --checkpoint /path/to/checkpoint.pth \
   --prototype-graph-dir /path/to/visual_prototypes \
   --temporal-graph-dir /path/to/temporal_prototypes \
-  --temporal-cluster-script ../../../build_prototype_clusters/form_temporal_clusters.py \
+  --temporal-cluster-script ../../build_prototype_clusters/form_temporal_clusters.py \
   --query-patch-count 5 \
   --device cuda:0 --llm-device cuda:0
 ```
@@ -267,7 +265,19 @@ python explanation_report.py --view-only --output pattern_report_outputs/020_003
 
 This opens `http://127.0.0.1:8765/report.html`. On a remote server, first run `ssh -N -L 8765:127.0.0.1:8765 user@server` on your own computer.
 
-## Ablations and interpretability experiments
+### Other scripts in `src/interpretations/`
+
+| Script | Purpose |
+|---|---|
+| `prot_graphs/generate_vis_sim_graph.py` | Builds and serves a graph of visually similar patches, using the prototype graph from step 1 |
+| `prot_graphs/analyze_prototypes.py` | Lists prototypes whose most strongly activated patches are highly salient |
+| `report_builder/gate_agreement_survey.py` | Measures how well each stage's gate agrees with the final saliency map over many frames |
+| `report_builder/explanation_size_survey.py` | Counts how many concepts are needed to explain 90% of a patch's stage-4 gate, across saved reports |
+| `find_significant_temporal.py` | Finds frames where temporal concepts have a high weight |
+
+More example commands are in `src/interpretations/run_cmnds.txt`.
+
+## Ablations
 
 These ablations change a trained model at test time to check whether its explanations reflect what it uses. Run them from `src/`:
 
@@ -280,8 +290,6 @@ These ablations change a trained model at test time to check whether its explana
 | How good are the gates and the per-source maps as saliency maps? | `python ablations/evaluate_gate_maps.py`, `python ablations/evaluate_priority_maps.py` |
 
 Add `--dataset` and `--checkpoint` to each command.
-
-Further experiments are in `src/interpretability_exp/`:
 
 ## Results
 

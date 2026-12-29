@@ -32,8 +32,8 @@ from torch.utils.data import DataLoader
 SOURCES = ("visual", "temporal", "position")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-# exp4_expl_report/ -> interpretability_exp/ -> src/
-SRC_DIR = SCRIPT_DIR.parents[1]
+# interpretations/ -> src/
+SRC_DIR = SCRIPT_DIR.parents[0]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 

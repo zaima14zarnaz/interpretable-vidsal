@@ -21,11 +21,11 @@ python explanation_report.py \
   --query-patch-count 5 \
   --api-image-max-side 256 \
   --api-jpeg-quality 90 \
-  --prototype-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/prot_graphs/generate_prot_graph.py \
+  --prototype-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretations/prot_graphs/generate_prot_graph.py \
   --prototype-graph-dir /data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/visual_prototypes \
   --temporal-graph-dir /data/quantization/zaima/videosal_datasets/dhf1k/explanation_graphs/temporal_prototypes \
   --temporal-cluster-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/form_temporal_clusters.py \
   --temporal-viewer-script /home/z/zaimazarnaz/research1/ExplainableSaliency/src/build_prototype_clusters/view_temporal_clusters.py \
 
 # View report
-python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretability_exp/exp4_expl_report/report_builder/pattern_report_outputs/020_0032.png
+python explanation_report.py --view-only --output /home/z/zaimazarnaz/research1/ExplainableSaliency/src/interpretations/report_builder/pattern_report_outputs/020_0032.png
