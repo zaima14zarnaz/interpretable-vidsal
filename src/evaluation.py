@@ -179,6 +179,7 @@ TEMPORAL_VAL_SPLIT = train_cfg.TEMPORAL_VAL_SPLIT
 
 
 BANK_SOURCE = train_cfg.DEFAULT_BANK_SOURCE
+TEMPORAL_CACHE_OVERRIDE: Optional[str] = None  # --temporal-cache-dir
 
 
 def configure_dataset(dataset: str, bank_source: str = train_cfg.DEFAULT_BANK_SOURCE) -> None:
@@ -195,6 +196,23 @@ def configure_dataset(dataset: str, bank_source: str = train_cfg.DEFAULT_BANK_SO
     TEMPORAL_CLUSTER_DIR = train_cfg.TEMPORAL_CLUSTER_DIR
     TEMPORAL_EXPECTED_CLUSTERS = train_cfg.TEMPORAL_EXPECTED_CLUSTERS
     TEMPORAL_VAL_SPLIT = train_cfg.TEMPORAL_VAL_SPLIT
+
+
+def _select_temporal_cache(checkpoint: Dict[str, Any]) -> None:
+    """--temporal-cache-dir, else the cache the checkpoint was trained with (same dataset,
+    folder still there), else the dataset's default folder."""
+    global TEMPORAL_CACHE_DIR
+    recorded = (checkpoint.get("model_config") or {}).get("temporal_cache_dir")
+    if TEMPORAL_CACHE_OVERRIDE:
+        TEMPORAL_CACHE_DIR = TEMPORAL_CACHE_OVERRIDE
+    elif (
+        recorded
+        and checkpoint.get("dataset") == DATASET
+        and os.path.isfile(os.path.join(recorded, "index.sqlite"))
+    ):
+        TEMPORAL_CACHE_DIR = recorded
+    print(f"Temporal flow cache: {TEMPORAL_CACHE_DIR}")
+
 
 # --stage_map_eval post-processing for the stage3 / stage4 gate maps.
 # M_* are single-source stage-4 maps: name -> source in GATE_SOURCES.
@@ -219,6 +237,7 @@ CHECKPOINT_DECODER_KEYS = {
     "fine_unary_mask_strength": 1.0,
     "stage2_backbone_fusion_enabled": False,
     "stage3_refine_max_factor": None,
+    "context_mode": "raw",
 }
 GATE_INTERVENTIONS = ("none", "uniform", "shuffle")
 # Score-term ablations of the concept-token logit z = (unary + lambda*context)/tau + log a:
@@ -635,7 +654,12 @@ def _finish_checks(ablation: Tuple[str, ...]) -> None:
                 check["zeroed_term_abs_mean"][term] = mean
                 label = {"unary": "|unary|", "context": "|lambda*context|",
                          "activation": "|log a|"}[term]
-                term_notes.append(f"{label} {mean:.4f} ({count} calls)")
+                term_notes.append(f"{label} {mean:.2e} ({count} calls)")
+                if mean < 1e-3:
+                    print(
+                        f"  WARNING {stage}: {label} was already ~0 ({mean:.2e}) before it was "
+                        "zeroed, so this ablation says nothing about whether the term is useful."
+                    )
         if ablation[0] == "uniform" and check["max_abs_gate_minus_1"] > 1e-5:
             problems.append("gate is not 1 everywhere")
         if ablation[0] == "shuffle":
@@ -876,6 +900,8 @@ class PaddedStartTemporalFlowCache(train_cfg.TemporalFlowCache):
                 f"{self.directory}/manifest.json names no bank_directory; cannot "
                 "recompute padded windows. Rebuild the cache with cache_optical_flow.py."
             )
+        if not (Path(bank_dir) / "manifest.json").is_file():
+            bank_dir = TEMPORAL_CLUSTER_DIR  # the bank was moved; its identity is checked below
         recorded = contract["flow_config"]["estimator"]["estimator"]
         backend = self.flow_backend
         if backend == "auto":
@@ -1011,7 +1037,7 @@ def build_val_loader(pad_start: bool = False) -> Tuple[DataLoader, DatasetLoader
     val_dataset = DatasetLoader(
         VAL_DATASET_DIR,
         window_len=WINDOW_LEN,
-        stride=32,
+        stride=1,
         random_train_sampling=False,
         return_sample_metadata=need_metadata,
         pad_start=pad_start,
@@ -1125,6 +1151,7 @@ def evaluate_checkpoint(
             f"NOTE: checkpoint was trained with --dataset {trained_on}; "
             f"evaluating on {DATASET}."
         )
+    _select_temporal_cache(checkpoint)
     model_kwargs = get_model_kwargs()
     saved_config = checkpoint.get("model_config") or {}
     decoder_config = {}
@@ -1302,6 +1329,7 @@ def evaluate_checkpoint(
         "evaluated_at": datetime.now().isoformat(timespec="seconds"),
     }
 
+    os.makedirs(output_dir, exist_ok=True)  # may have been deleted during the run
     results_path = os.path.join(output_dir, "evaluation_results.json")
     with open(results_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
@@ -1465,6 +1493,12 @@ def parse_args() -> argparse.Namespace:
         help=f"Checkpoint to evaluate. Default: {CHECKPOINT_PATH}",
     )
     parser.add_argument(
+        "--temporal-cache-dir",
+        default=None,
+        help="Optical-flow cache folder. Default: the one recorded in the checkpoint if it "
+             "still exists, else the dataset's default folder.",
+    )
+    parser.add_argument(
         "--stage_map_eval",
         choices=STAGE_MAP_CHOICES,
         default="final",
@@ -1548,7 +1582,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    global TEMPORAL_CACHE_OVERRIDE
     args = parse_args()
+    TEMPORAL_CACHE_OVERRIDE = args.temporal_cache_dir
     configure_dataset(args.dataset, args.bank_source or train_cfg.DEFAULT_BANK_SOURCE)
     if args.ablation_table:
         run_ablation_table(args)

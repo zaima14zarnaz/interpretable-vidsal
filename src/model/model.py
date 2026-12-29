@@ -68,6 +68,47 @@ relative to stage 4 (before the mean-1 normalisation). It has no parameters;
 None or 1 switches it off (stage 3 independent, as before). set_stage3_refine_max_factor()
 changes it on a built model.
 
+context_mode="relative" makes the contextual score scene-specific:
+    context = how a concept compares with the frame's other activated concepts
+              - how it usually compares
+The "usual result" is one number per prototype, estimated jointly with the frame
+average, so a fixed score per concept (which only repeats the unary score) cancels
+exactly. It needs no loss. See DecoderBlock._relative_context. "raw" (the default)
+is the earlier score, for existing checkpoints. Changing the mode needs training.
+
+context_mode="duel" scores concepts only by comparing them (stages 3 and 4). Every
+pair of a source's prototypes gets one margin, the same in every frame:
+    d_nm = 2 (s_n - s_m) + matchup_nm,   g_nm = tanh(d_nm / 2)  in (-1, 1)
+(s = general strength; matchup lets B beat A although A is stronger overall), and
+    unary_n   = sum_m typical_share_m * g_nm                 (typical opponents)
+    context_n = sum_m (frame_share_m - typical_share_m) * g_nm   (this frame's)
+    z = (unary + context) / tau + log a                      (no lambda)
+so unary + context is the concept's mean duel result against the frame, and there
+is no score that bypasses the duels. While training with saliency maps the model
+returns duel_loss (the more salient concept of a frame should win its duels); the
+caller must add it to the total loss. See DecoderBlock._duel_scores and duel_loss.
+It also returns context_loss: the SAME prototype should get a higher contextual score
+in the frame where its patches are more salient. Pairs are formed between the current
+frames and a memory of recent training frames (see context_loss); the memory is not
+saved in checkpoints.
+
+context_mode="neighborhood" has no arena. Concepts are not compared with each other;
+the contextual score reads the concepts in the patches AROUND a patch (stages 3 and 4):
+    unary_n   = MLP(prototype n)                       same in every frame and place
+    e_i       = sum_j a_j (unary_j - typical_j)         the surroundings, one number
+    context_i = b_n * e_i
+    z = (unary + context) / tau + log a                (no lambda)
+j runs over every concept slot with ANOTHER prototype in the patches around patch i
+(stage 4: 1 patch away, stage 3: up to 2). Where j lies relative to patch i does not
+matter: every neighbour counts with the same weight b_n. a_j: activation share of slot j in
+its own patch. typical_j: mean unary score at j's place of the frame, so centre bias
+cancels. b_n: one signed number, how strongly concept n reacts to salient surroundings,
+from an MLP on the prototype; it starts at 0. Because e_i is a sum,
+every neighbour's contribution, b_n a_j (unary_j - typical_j), can be reported exactly. The unary scores inside the context
+are detached: a unary score keeps meaning "how salient is this concept". While training
+with saliency maps the model returns context_loss (see neighborhood_loss);
+context_accuracy also in validation. See DecoderBlock._neighborhood_scores.
+
 detach_decoder_concept_inputs=True gives the decoder detached copies of the concept
 modules' outputs (activations, prototypes, concept representation, temporal
 evidence). Saliency gradients then cannot reshape the prototype assignments; only
@@ -95,9 +136,17 @@ import torch.nn.functional as F
 from model.backbones.video_swin_custom import VideoSwinTransformer
 
 if __package__:
-    from .losses import VisualConceptLossMixin, TemporalConceptLossMixin
+    from .losses import (
+        VisualConceptLossMixin,
+        TemporalConceptLossMixin,
+        prepare_saliency_sequence,
+    )
 else:
-    from losses import VisualConceptLossMixin, TemporalConceptLossMixin
+    from losses import (
+        VisualConceptLossMixin,
+        TemporalConceptLossMixin,
+        prepare_saliency_sequence,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -192,10 +241,21 @@ def is_bank_tied_state_key(key: str, *, include_unbanked_prototypes: bool = Fals
     """True for prototypes/buffers that belong to a specific cluster bank.
 
     Always: stage-4 visual prototypes, temporal prototypes, temporal reference
-    buffers and the temporal bank identity. With include_unbanked_prototypes,
+    buffers, the temporal bank identity, the concept co-occurrence tables of
+    context_mode="relative" and the typical shares of context_mode="duel" and
+    "neighborhood". With
+    include_unbanked_prototypes,
     also the stage 1-3 visual prototypes (not tied to a bank, but prototypes).
     """
     if key == "concept_creations.stage4.visual_concepts":
+        return True
+    # Which concepts occur together is a property of the dataset and its banks.
+    if (
+        ".context_cooccurrence_" in key
+        or ".duel_share_" in key
+        or ".place_share_" in key
+        or key.endswith(".context_updates")
+    ):
         return True
     if key.startswith(_TEMPORAL_BANK_STATE_PREFIX) and key[
         len(_TEMPORAL_BANK_STATE_PREFIX):
@@ -574,6 +634,7 @@ class TemporalConceptCreation(TemporalConceptLossMixin, nn.Module):
         representation = activations.to(prototypes.dtype) @ prototypes
         fs = {"B": B, "C": self.concept_dim, "T": 1, "H": H, "W": W}
         out = {
+            "temporal_prototype_bank": prototypes,
             "active_temporal_prototypes": prototypes[selected].view(
                 B, 1, H, W, self.top_k, -1
             ),
@@ -666,6 +727,7 @@ class ExplainableVidSalModel(nn.Module):
         temporal_loss_weights: Optional[Dict[str, float]] = None,
         stage3_refine_max_factor: float = 1.0,
         stage4_num_concepts: Optional[int] = None,
+        context_mode: str = "raw",
         **legacy_temporal_options: Any,
     ):
         super().__init__()
@@ -799,6 +861,16 @@ class ExplainableVidSalModel(nn.Module):
                 concept_dim if self.temporal_concept_creation is not None else None
             ),
             stage3_refine_max_factor=stage3_refine_max_factor,
+            context_mode=context_mode,
+            visual_bank_sizes={
+                stage: module.num_visual_concepts
+                for stage, module in self.concept_creations.items()
+            },
+            temporal_bank_size=(
+                self.temporal_concept_creation.num_concepts
+                if self.temporal_concept_creation is not None
+                else None
+            ),
         )
         self.compute_projection_isometry = bool(compute_projection_isometry)
         self.source_weighted_gate = bool(source_weighted_gate)
@@ -871,6 +943,11 @@ class ExplainableVidSalModel(nn.Module):
             return False
         self.temporal_concept_creation.reinitialize_concepts_from_references()
         return True
+
+    def reset_context_heads(self) -> None:
+        """See DecoderBlock.reset_context_heads; call after loading a "raw" checkpoint."""
+        for block in self.saliency_prediction.fusion_blocks.values():
+            block.reset_context_heads()
 
     @property
     def stage3_refine_max_factor(self) -> Optional[float]:
@@ -1377,6 +1454,9 @@ class ExplainableVidSalModel(nn.Module):
                 output_size=self._decoder_output_size(last_rgb_frame),
                 return_details=return_decoder_diagnostics,
             )
+            # Live tensors for the duel loss only; not part of the public output.
+            duel_terms = pred_out.pop("stage_duel_terms", {})
+            neighborhood_terms = pred_out.pop("stage_neighborhood_terms", {})
             if not return_details:
                 return pred_out["saliency_map"]
             decoder_features_shape = {
@@ -1388,6 +1468,19 @@ class ExplainableVidSalModel(nn.Module):
                 extra["projection_isometry_loss"] = (
                     self.prototype_projection_isometry_loss()
                 )
+            if duel_terms and self.training and saliency_maps is not None:
+                extra["duel_loss"], extra["duel_accuracy"] = duel_loss(
+                    duel_terms, saliency_maps
+                )
+                extra["context_loss"], extra["context_accuracy"] = context_loss(
+                    duel_terms, saliency_maps
+                )
+                self.saliency_prediction.remember_context_frames(duel_terms, saliency_maps)
+            if neighborhood_terms and saliency_maps is not None:
+                loss, accuracy = neighborhood_loss(neighborhood_terms, saliency_maps)
+                extra["context_accuracy"] = accuracy
+                if self.training:
+                    extra["context_loss"] = loss
             if self.stage3_dependency_max_factor is not None and self.training:
                 # With the bound on, penalise the stage-3 gate BEFORE the bound, so
                 # stage 3 still learns to stay within the factor instead of
@@ -2215,6 +2308,7 @@ class VisualConceptCreation(VisualConceptLossMixin, nn.Module):
         return {
             "losses": losses,
             "active_visual_prototypes": visual_out["active_visual_prototypes"],
+            "visual_prototype_bank": F.normalize(self.visual_concepts, dim=-1),
             "active_visual_prototype_indices": visual_out[
                 "active_visual_prototype_indices"
             ],
@@ -2961,6 +3055,24 @@ _UNARY_MASK_STAGES = ("stage1", "stage2")
 
 _PRIORITY_MODES = ("none", "pairwise", "unary_mask")
 
+# Contextual score: "raw" comparison, "relative" to the concept's usual result, "duel"
+# (unary and contextual score both read from one table of prototype duels), or
+# "neighborhood" (no comparison: adds up the unary scores of the surrounding concepts).
+CONTEXT_MODES = ("raw", "relative", "duel", "neighborhood")
+# context_mode="neighborhood": how many patches away the surroundings reach.
+_NEIGHBORHOOD_RADIUS = {"stage4": 1, "stage3": 2}
+# Update rate of the co-occurrence tables and typical shares once 1 / rate batches have been seen;
+# before that they are the plain average of all batches so far.
+_CONTEXT_TABLE_RATE = 0.001
+# Share of the tables given to "every concept meets every concept", so a concept
+# that was rarely or never seen falls back to its average result against the bank.
+_CONTEXT_TABLE_PRIOR = 0.001
+# context_mode="duel": recent training frames kept per stage and source for context_loss.
+_CONTEXT_MEMORY_FRAMES = 256
+# Starting lambda for context_mode="relative": softplus(-2.97) = 0.05. The comparison
+# vectors are standardised, so 0.69 (the "raw" start) would swamp the unary score.
+_RELATIVE_STRENGTH_INIT = -2.97
+
 
 _SIDE_UPSAMPLE_SCALES: Dict[str, int] = {
     "stage1": 4,
@@ -3120,6 +3232,9 @@ def _build_shared_visual_modality_from_concept_out(
         "validity_mask": concept_out["visual_validity_mask"],
         "projected_prototypes": projected_prototypes,
         "similarity_maps": None,
+        # For context_mode="relative": which prototype each slot holds, and the bank.
+        "prototype_ids": concept_out["active_visual_prototype_indices"],
+        "prototype_bank": concept_out.get("visual_prototype_bank"),
     }
 
 
@@ -3662,6 +3777,180 @@ def _normalise_refine_factor(max_factor: Optional[float]) -> Optional[float]:
     return None if value == 1.0 else value
 
 
+def _prototype_frame_saliency(
+    terms: Dict[str, torch.Tensor], last: torch.Tensor
+) -> torch.Tensor:
+    """[F, M] activation-weighted mean ground truth of the patches activating a prototype.
+
+    last: [F, 1, h, w] last-frame saliency. 0 where a prototype is absent."""
+    ids = terms["prototype_ids"]
+    activations = terms["activations"].detach().float()
+    shares = terms["shares"].detach().float()
+    H, W = terms["spatial_hw"]
+    F_, N = ids.shape
+    if last.shape[0] != F_:
+        raise ValueError(
+            f"The duel losses need one saliency map per frame, got {last.shape[0]} for {F_}"
+        )
+    cells = F.adaptive_avg_pool2d(last.to(shares.device), (H, W)).reshape(F_, H * W)
+    slots = cells.repeat_interleave(N // (H * W), dim=1)  # [F, N], patch order
+    mass = torch.zeros_like(shares).scatter_add_(1, ids, activations)
+    weighted = torch.zeros_like(shares).scatter_add_(1, ids, activations * slots)
+    return weighted / mass.clamp_min(1e-12)
+
+
+def _context_targets(terms: Dict[str, torch.Tensor], saliency_maps: torch.Tensor) -> torch.Tensor:
+    """[F, M] log(1 + prototype saliency / frame mean), detached.
+
+    Relative to the frame because the gate is; the log only keeps a few extreme patches
+    from dominating the pair weights (the order of two frames does not change)."""
+    last = prepare_saliency_sequence(saliency_maps)[:, :, -1].detach().float()
+    last = last / last.mean((-3, -2, -1), keepdim=True).clamp_min(1e-12)
+    return torch.log1p(_prototype_frame_saliency(terms, last))
+
+
+def context_loss(
+    stage_terms: Dict[str, Dict[str, Dict[str, torch.Tensor]]],
+    saliency_maps: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(loss, accuracy): a prototype's contextual score should rise with its saliency.
+
+    For prototype n active in frames A (current) and B (current or remembered):
+        softplus(-(c_n^A - c_n^B) sign(S_n^A - S_n^B) / tau),
+    weighted by sqrt(share_n^A share_n^B) |S_n^A - S_n^B|. c is the contextual score minus
+    the frame's share-weighted average (the softmax ignores a shift of a whole frame), S is
+    _context_targets. The unary score is the same in both frames, so it cancels.
+    Remembered frames store only shares and saliency; their contextual scores are
+    recomputed here from the CURRENT duel table, so they are never stale and also train
+    it. Shares and targets are detached. Averaged over sources and stages. accuracy is the
+    weighted share of pairs in the right order (0.5 = chance)."""
+    losses: List[torch.Tensor] = []
+    accuracies: List[torch.Tensor] = []
+    reference = None
+    for sources in stage_terms.values():
+        for terms in sources.values():
+            margins = terms["margins"]
+            reference = margins
+            with torch.autocast(device_type=margins.device.type, enabled=False):
+                result = torch.tanh(0.5 * margins.float())
+                current = terms["shares"].detach().float()
+                shares = torch.cat([current, terms["memory_shares"].float()])
+                target = torch.cat(
+                    [_context_targets(terms, saliency_maps), terms["memory_targets"].float()]
+                )
+                context = (shares - terms["typical"].float()) @ result.T  # [F + Q, M]
+                context = context - (shares * context).sum(-1, keepdim=True)
+                n = len(current)
+                gap = target[:n, None] - target[None]  # [F, F + Q, M]
+                # A frame paired with itself has gap 0, so it weighs nothing.
+                weight = (shares[:n, None] * shares[None]).sqrt() * gap.abs()
+                total = weight.sum()
+                if not bool(total > 0):
+                    continue
+                signed = (context[:n, None] - context[None]) * gap.sign() / terms["tau"]
+                losses.append((weight * F.softplus(-signed)).sum() / total)
+                right = (signed.detach() > 0).float() + 0.5 * (signed.detach() == 0).float()
+                accuracies.append((weight * right).sum() / total)
+    if not losses:
+        return reference.sum() * 0.0, reference.new_tensor(float("nan"))
+    return torch.stack(losses).mean(), torch.stack(accuracies).mean()
+
+
+def neighborhood_loss(
+    stage_terms: Dict[str, Dict[str, Dict[str, Any]]],
+    saliency_maps: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(loss, accuracy): of two patches with the SAME best prototype in the SAME frame,
+    the more salient one should have the higher contextual score.
+
+        softplus(-(c_i - c_j) sign(y_i - y_j) / tau),  weight sqrt(a_i a_j) |y_i - y_j|
+
+    y = log(1 + patch saliency / frame mean). The unary score is equal in both patches, so
+    only the contextual score can lower this loss; it trains b only. Averaged over
+    frames, sources and stages. accuracy: weighted share of pairs in the right order (0.5 =
+    chance, also while b is 0)."""
+    last = prepare_saliency_sequence(saliency_maps)[:, :, -1].detach().float()
+    last = last / last.mean((-3, -2, -1), keepdim=True).clamp_min(1e-12)
+    losses: List[torch.Tensor] = []
+    accuracies: List[torch.Tensor] = []
+    reference = None
+    for sources in stage_terms.values():
+        for terms in sources.values():
+            context = terms["context"].float()  # [F, H*W, K]
+            reference = context
+            F_, P, _ = context.shape
+            if last.shape[0] != F_:
+                raise ValueError(
+                    f"neighborhood_loss needs one saliency map per frame, got {last.shape[0]} for {F_}"
+                )
+            target = F.adaptive_avg_pool2d(last.to(context.device), terms["spatial_hw"])
+            target = torch.log1p(target.reshape(F_, P))
+            activation, slot = terms["activations"].detach().float().max(-1)
+            ids = terms["prototype_ids"].gather(-1, slot[..., None])[..., 0]
+            score = context.gather(-1, slot[..., None])[..., 0]
+            gap = target[:, :, None] - target[:, None]  # [F, P, P]
+            weight = (activation[:, :, None] * activation[:, None]).clamp_min(0).sqrt()
+            weight = weight * gap.abs() * (ids[:, :, None] == ids[:, None])
+            total = weight.sum((1, 2))
+            ok = total > 0
+            if not bool(ok.any()):
+                continue
+            signed = (score[:, :, None] - score[:, None]) * gap.sign() / terms["tau"]
+            losses.append(((weight * F.softplus(-signed)).sum((1, 2))[ok] / total[ok]).mean())
+            signed = signed.detach()
+            right = (signed > 0).float() + 0.5 * (signed == 0).float()
+            accuracies.append(((weight * right).sum((1, 2))[ok] / total[ok]).mean())
+    if not losses:
+        return reference.sum() * 0.0, reference.new_tensor(float("nan"))
+    return torch.stack(losses).mean(), torch.stack(accuracies).mean()
+
+
+def duel_loss(
+    stage_terms: Dict[str, Dict[str, Dict[str, torch.Tensor]]],
+    saliency_maps: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(loss, accuracy): the more salient of two concepts in a frame should win.
+
+    stage_terms[stage][source] holds margins [M, M] (d_nm, the log-odds that n is
+    more salient than m) and, per frame, prototype_ids / activations [F, N] and
+    shares [F, M]. A concept's saliency S_n is the activation-weighted mean ground
+    truth of the frame's patches that activate it. Per frame:
+        sum_nm w_nm BCE(sigmoid(d_nm), S_n > S_m) / sum_nm w_nm,
+        w_nm = share_n share_m |S_n - S_m|,
+    averaged over frames, then over sources and stages. Ties weigh nothing. The
+    targets and weights are detached, so only the margins are trained. accuracy
+    is the same weighted share of pairs whose winner is right (0.5 = chance)."""
+    last = prepare_saliency_sequence(saliency_maps)[:, :, -1].detach()  # [B, 1, h, w]
+    losses: List[torch.Tensor] = []
+    accuracies: List[torch.Tensor] = []
+    reference = None
+    for sources in stage_terms.values():
+        for terms in sources.values():
+            margins = terms["margins"].float()
+            reference = margins
+            shares = terms["shares"].detach().float()
+            saliency = _prototype_frame_saliency(terms, last)
+            frame_losses, frame_accuracies = [], []
+            for frame in range(len(shares)):
+                present = shares[frame].nonzero(as_tuple=True)[0]
+                share, value = shares[frame, present], saliency[frame, present]
+                gap = value[:, None] - value[None, :]
+                weight = share[:, None] * share[None, :] * gap.abs()
+                total = weight.sum()
+                if not bool(total > 0):
+                    continue
+                signed = margins[present][:, present] * gap.sign()
+                frame_losses.append((weight * F.softplus(-signed)).sum() / total)
+                right = (signed.detach() > 0).float() + 0.5 * (signed.detach() == 0).float()
+                frame_accuracies.append((weight * right).sum() / total)
+            if frame_losses:
+                losses.append(torch.stack(frame_losses).mean())
+                accuracies.append(torch.stack(frame_accuracies).mean())
+    if not losses:
+        return reference.sum() * 0.0, reference.new_tensor(float("nan"))
+    return torch.stack(losses).mean(), torch.stack(accuracies).mean()
+
+
 def _bound_gate_to_reference(
     result: Dict[str, Any], reference_gate: torch.Tensor, max_factor: float
 ) -> Dict[str, Any]:
@@ -3742,8 +4031,14 @@ class DecoderBlock(nn.Module):
         position_prior_resolution: Tuple[int, int] = (7, 12),
         position_prior_init: Optional[torch.Tensor] = None,
         position_source_dropout: float = 0.0,
+        context_mode: str = "raw",
+        context_bank_sizes: Optional[Dict[str, int]] = None,
+        neighborhood_radius: int = 1,
+        neighborhood_grid: Tuple[int, int] = (7, 12),
     ):
         super().__init__()
+        if context_mode not in CONTEXT_MODES:
+            raise ValueError(f"context_mode must be one of {CONTEXT_MODES}, got {context_mode!r}")
         if assignment_temperature <= 0.0:
             raise ValueError(
                 f"assignment_temperature must be > 0, got {assignment_temperature}"
@@ -3916,7 +4211,9 @@ class DecoderBlock(nn.Module):
                 torch.zeros(2 * self.pos_num_frequencies)
             )
             self.raw_spatial_strength = nn.Parameter(torch.tensor(-2.1972246))
-            self.raw_pairwise_strength = nn.Parameter(torch.tensor(0.0))
+            self.raw_pairwise_strength = nn.Parameter(
+                torch.tensor(_RELATIVE_STRENGTH_INIT if context_mode == "relative" else 0.0)
+            )
         else:
             self.factor_query = None
             self.factor_key = None
@@ -3947,7 +4244,7 @@ class DecoderBlock(nn.Module):
             self.source_unary_mlps = nn.ModuleDict(
                 {name: _unary_head() for name in prototype_sources}
             )
-            if self.priority_mode == "pairwise":
+            if self.priority_mode == "pairwise" and context_mode != "neighborhood":
                 self.source_factor_query = nn.ModuleDict(
                     {name: _factor_head(0.001) for name in prototype_sources}
                 )
@@ -3970,6 +4267,187 @@ class DecoderBlock(nn.Module):
             self.source_factor_query = None
             self.source_factor_key = None
             self.source_weight_mlp = None
+        # Stages without a contextual score have nothing to make relative.
+        self.context_mode = context_mode if self.priority_mode == "pairwise" else "raw"
+        self.source_context_beta = None
+        if self.context_mode in ("relative", "duel", "neighborhood"):
+            if not (self.source_weighted_gate and self.use_shared_concept_activations):
+                raise ValueError(
+                    f"context_mode={self.context_mode!r} needs source_weighted_gate=True and "
+                    "use_shared_concept_activations=True."
+                )
+            for name in self.source_unary_mlps:
+                size = int((context_bank_sizes or {}).get(name) or 0)
+                if size < 2:
+                    raise ValueError(
+                        f"context_mode={self.context_mode!r} needs the {name} bank size."
+                    )
+                if self.context_mode == "neighborhood":
+                    # Per place: mean over training frames of the activation share of
+                    # every prototype in the patch there, [H*W, M].
+                    self.register_buffer(
+                        f"place_share_{name}",
+                        torch.zeros(int(neighborhood_grid[0]) * int(neighborhood_grid[1]), size),
+                    )
+                    continue
+                if self.context_mode == "duel":
+                    # Mean over training frames of each prototype's activation share.
+                    self.register_buffer(f"duel_share_{name}", torch.zeros(size))
+                    # Recent training frames for context_loss; never in checkpoints.
+                    for kind in ("shares", "targets"):
+                        self.register_buffer(
+                            f"context_memory_{kind}_{name}",
+                            torch.zeros(_CONTEXT_MEMORY_FRAMES, size),
+                            persistent=False,
+                        )
+                    continue
+                # Mean over frames of share_i * share_j, without / with the spatial kernel.
+                self.register_buffer(f"context_cooccurrence_{name}", torch.zeros(size, size))
+                self.register_buffer(
+                    f"context_cooccurrence_spatial_{name}", torch.zeros(size, size)
+                )
+            self.register_buffer("context_updates", torch.zeros((), dtype=torch.long))
+        if self.context_mode == "duel":
+            self._context_memory_seen = {name: 0 for name in self.source_factor_query}
+            # Marks a checkpoint whose comparison heads were trained as duels.
+            self.register_buffer("duel_format", torch.ones((), dtype=torch.long))
+        if self.context_mode == "neighborhood":
+            self.neighborhood_radius = int(neighborhood_radius)
+            self.neighborhood_grid = (int(neighborhood_grid[0]), int(neighborhood_grid[1]))
+            # b_n from the prototype; 0 at the start, so the score starts as the unary one.
+            self.source_context_beta = nn.ModuleDict(
+                {name: nn.Sequential(
+                    nn.Linear(self.token_dim, priority_hidden),
+                    nn.ReLU(),
+                    nn.Linear(priority_hidden, 1),
+                ) for name in self.source_unary_mlps}
+            )
+            for head in self.source_context_beta.values():
+                nn.init.zeros_(head[-1].weight)
+                nn.init.zeros_(head[-1].bias)
+        if self.context_mode in ("duel", "neighborhood"):
+            # Unused here (no lambda, no spatial kernel). Kept, frozen, so checkpoints
+            # from the other modes load and code reading them still works.
+            for parameter in (
+                self.raw_pairwise_strength,
+                self.raw_spatial_strength,
+                self.raw_spatial_frequency_weights,
+            ):
+                parameter.requires_grad = False
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        if (
+            self.context_mode == "duel"
+            and prefix + "duel_format" not in state_dict
+            and any(key.startswith(prefix + "source_factor_query.") for key in state_dict)
+        ):
+            # Checkpoint from another mode. Its unary MLP becomes the duel strength;
+            # its comparison heads were trained for another calculation, so they start
+            # fresh, and its context statistics do not apply.
+            import warnings
+
+            warnings.warn(
+                "Loading a checkpoint from another context_mode into a 'duel' model: its "
+                "comparison heads are discarded. Right for fine-tuning; to EVALUATE that "
+                "checkpoint, build the model with its own context_mode instead.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self.reset_context_heads()
+            for key in list(state_dict):
+                if key.startswith(prefix + "context_"):
+                    del state_dict[key]
+            for name in ("source_factor_query", "source_factor_key"):
+                for key, value in getattr(self, name).state_dict(prefix=f"{prefix}{name}.").items():
+                    state_dict[key] = value.detach().clone()
+        if self.context_mode == "neighborhood" and not any(
+            key.startswith(prefix + "source_context_beta.") for key in state_dict
+        ) and any(key.startswith(prefix + "source_unary_mlps.") for key in state_dict):
+            # Checkpoint from an arena mode: keep its unary scores, drop its arena.
+            if prefix + "duel_format" in state_dict:
+                error_msgs.append(
+                    "A context_mode='duel' checkpoint has no separate unary score (it is a duel "
+                    "result), so it cannot start a 'neighborhood' model. Use a 'raw' or "
+                    "'relative' checkpoint."
+                )
+            import warnings
+
+            warnings.warn(
+                "Loading a checkpoint from another context_mode into a 'neighborhood' model: its "
+                "arena is discarded and the contextual score starts at 0. Right for fine-tuning; "
+                "to EVALUATE that checkpoint, build the model with its own context_mode instead.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            for key in list(state_dict):
+                if key.startswith(tuple(prefix + part for part in (
+                    "source_factor_query.", "source_factor_key.", "context_", "duel_"
+                ))):
+                    del state_dict[key]
+            for key, value in self.source_context_beta.state_dict(prefix=f"{prefix}source_context_beta.").items():
+                state_dict[key] = value.detach().clone()
+        if self.context_mode == "neighborhood":
+            self._convert_other_neighborhood_versions(state_dict, prefix, error_msgs)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # A checkpoint from context_mode="raw" has no tables: start them empty.
+        for name, _ in self.named_buffers(recurse=False):
+            if name.startswith(("context_", "duel_", "place_share_")) and prefix + name in missing_keys:
+                missing_keys.remove(prefix + name)
+
+    def _convert_other_neighborhood_versions(self, state_dict, prefix, error_msgs) -> None:
+        """Checkpoints of the versions with other neighbour weights. Only the first, b_n . E[place],
+        can be used: b_n becomes its average over the places."""
+        switches = [prefix + name for name in ("pair_weights", "typical_kind", "own_concept_gate")]
+        if any(int(state_dict[key]) for key in switches if key in state_dict):
+            error_msgs.append(
+                "This checkpoint was trained with another contextual score (concept pairs, one typical "
+                "score per frame, or the own-concept gate). Use the model.py it was trained with."
+            )
+            return
+        for key in list(state_dict):
+            if key in switches or key.startswith(prefix + "source_pair_mlp."):
+                del state_dict[key]
+        converted = False
+        for name, head in self.source_context_beta.items():
+            embedding = state_dict.pop(f"{prefix}source_neighbor_embedding.{name}", None)
+            if embedding is None:
+                continue
+            average = embedding.float().mean(0)  # over the places, [d]
+            last = f"{prefix}source_context_beta.{name}.{len(head) - 1}."
+            state_dict[last + "weight"] = (average @ state_dict[last + "weight"].float())[None]
+            state_dict[last + "bias"] = (average @ state_dict[last + "bias"].float())[None]
+            converted = True
+        if converted:
+            import warnings
+
+            warnings.warn(
+                "Loading a checkpoint trained with weights per relative place (b_n . E): every concept "
+                "keeps its average weight over the places. Right for fine-tuning; to EVALUATE that "
+                "checkpoint as it was trained, use the model.py with E.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    @torch.no_grad()
+    def reset_context_heads(self) -> None:
+        """Fresh comparison heads and starting lambda (no-op for "raw" / no context).
+
+        For fine-tuning a context_mode="raw" checkpoint in "relative" mode: its heads and
+        lambda were trained for the other calculation. Every other weight is kept.
+        In "duel" mode this restarts the matchups and keeps the strengths; loading a
+        checkpoint from another mode already does it."""
+        if self.context_mode not in ("relative", "duel"):
+            return
+        for heads, std in ((self.source_factor_query, 0.001), (self.source_factor_key, 0.0012)):
+            for head in heads.values():
+                head[0].reset_parameters()
+                nn.init.normal_(head[-1].weight, std=std)
+        if self.context_mode == "relative":
+            self.raw_pairwise_strength.fill_(_RELATIVE_STRENGTH_INIT)
 
     @property
     def spatial_strength(self) -> torch.Tensor:
@@ -3985,6 +4463,8 @@ class DecoderBlock(nn.Module):
             raise RuntimeError(
                 "pairwise_strength is only defined when priority_mode='pairwise'"
             )
+        if self.context_mode in ("duel", "neighborhood"):  # z = (unary + context) / tau + log a
+            return torch.ones_like(self.raw_pairwise_strength)
         return F.softplus(self.raw_pairwise_strength)
 
     def _normalized_spatial_grid(
@@ -4247,6 +4727,323 @@ class DecoderBlock(nn.Module):
         )
         return (context, stats)
 
+    @torch.no_grad()
+    def _update_context_tables(self, source, ids, shares, eta) -> None:
+        """Track which prototypes of ``source`` occur together in a frame.
+
+        ids, shares: [F, N]; a frame's shares sum to 1 (or to 0 if it has no
+        activation, and then it is skipped)."""
+        used = shares.sum(-1) > 0
+        count = int(used.sum())
+        if count == 0:
+            return
+        ids, shares, eta = ids[used], shares[used], eta.float()
+        table = getattr(self, f"context_cooccurrence_{source}")
+        spatial = getattr(self, f"context_cooccurrence_spatial_{source}")
+        frame = shares.new_zeros(count, table.shape[0]).scatter_add_(1, ids, shares)
+        located = shares.new_zeros(count, table.shape[0], eta.shape[-1]).scatter_add_(
+            1, ids[..., None].expand(-1, -1, eta.shape[-1]), shares[..., None] * eta
+        )
+        located = located.transpose(1, 2).reshape(-1, table.shape[0])
+        rate = max(_CONTEXT_TABLE_RATE, 1.0 / (int(self.context_updates) + 1))
+        table.lerp_((frame.T @ frame / count).to(table.dtype), rate)
+        spatial.lerp_((located.T @ located / count).to(spatial.dtype), rate)
+
+    def _usual_context(self, source, q_bank, k_bank) -> torch.Tensor:
+        """[M] how each prototype usually compares, for the CURRENT comparison heads.
+
+        Least-squares fit of   comparison(concept, frame) = usual(concept) + offset(frame)
+        over the frames summarised in the co-occurrence tables C. Its normal equations
+        are (diag(C 1) - C) usual = h, with h_i = sum_j Cs_ij (q_i.k_j - k_i.q_j) and Cs
+        the table with the spatial kernel. Computed from the live heads (with gradient),
+        so a fixed score per concept cancels at every step and is never rewarded."""
+        table = getattr(self, f"context_cooccurrence_{source}").double()
+        spatial = getattr(self, f"context_cooccurrence_spatial_{source}").double()
+        M = table.shape[0]
+        mean_kernel = float(spatial.sum() / table.sum()) if float(table.sum()) > 0 else 1.0
+        prior = _CONTEXT_TABLE_PRIOR / (M * M)
+        table, spatial = table + prior, spatial + prior * mean_kernel
+        q_bank, k_bank = q_bank.double(), k_bank.double()
+        h = (q_bank * (spatial @ k_bank) - k_bank * (spatial @ q_bank)).sum(-1)
+        laplacian = torch.diag(table.sum(1)) - table
+        # A constant can move between usual and offset; this picks usual.mean() = 0.
+        laplacian = laplacian + laplacian.diagonal().mean() / M
+        return torch.linalg.solve(laplacian, h - h.mean())
+
+    @staticmethod
+    def _standardise_bank(x: torch.Tensor) -> torch.Tensor:
+        """Centre a head's [M, R] output over the bank and scale it to RMS 1.
+
+        Without this, q and k start near 0 and each one's gradient is scaled by the
+        other, so the contextual score stays at ~0 for many steps."""
+        x = x - x.mean(dim=0, keepdim=True)
+        return x / x.square().mean().sqrt().clamp_min(1e-12)
+
+    def _relative_context(
+        self,
+        projected_bank: torch.Tensor,
+        prototype_ids: torch.Tensor,
+        activations: torch.Tensor,
+        candidate_valid: torch.Tensor,
+        x_coords: torch.Tensor,
+        y_coords: torch.Tensor,
+        source: str,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """context = how a concept compares here - how it usually compares.
+
+        projected_bank: [M, E] the source's whole bank, projected and normalised.
+        prototype_ids, activations, candidate_valid: [B, T, N], one per concept slot.
+
+        1. comparison_n = sum_m share_m kernel_nm (q_n.k_m - k_n.q_m) / sqrt(rank), over
+           all of the frame's activated concepts; share = activation / frame total.
+        2. minus the prototype's usual result (_usual_context).
+        3. minus the frame's average (share-weighted), so context averages 0 per frame.
+        q and k come from the prototype alone: how strongly it fires sets its weight on
+        others, not its own context, which would be another route to a fixed score."""
+        with torch.autocast(device_type=activations.device.type, enabled=False):
+            B, T, N = prototype_ids.shape
+            bank = projected_bank.float()
+            tokens = torch.cat([bank, bank.new_zeros(bank.shape[0], self.pos_dim + 1)], dim=-1)
+            scale = float(self.factorized_rank) ** -0.25  # q.k then carries 1 / sqrt(rank)
+            q_bank = self._standardise_bank(self.source_factor_query[source](tokens)) * scale
+            k_bank = self._standardise_bank(self.source_factor_key[source](tokens)) * scale
+            ids = prototype_ids.reshape(B * T, N)
+            valid = candidate_valid.reshape(B * T, N).float()
+            weights = activations.reshape(B * T, N).float().clamp_min(0.0) * valid
+            shares = weights / weights.sum(-1, keepdim=True).clamp_min(_PRIORITY_EPS)
+            eta, _ = self._build_spatial_factors(
+                x_coords, y_coords, dtype=torch.float32, device=ids.device
+            )
+            if self.training:
+                self._update_context_tables(source, ids, shares, eta.detach())
+            q, k = q_bank[ids], k_bank[ids]  # [F, N, R]
+            q_frame = torch.einsum("fn,fnr,ns->frs", shares, q, eta)
+            k_frame = torch.einsum("fn,fnr,ns->frs", shares, k, eta)
+            comparison = torch.einsum("fnr,ns,frs->fn", q, eta, k_frame) - torch.einsum(
+                "fnr,ns,frs->fn", k, eta, q_frame
+            )
+            usual = self._usual_context(source, q_bank, k_bank).float()
+            context = comparison - usual[ids]
+            context = context - (shares * context).sum(-1, keepdim=True)
+            context = (context * valid).view(B, T, N)
+            stats = self._factorized_comparison_stats(
+                q.view(B, T, N, -1), k.view(B, T, N, -1), context,
+                weights.sum(-1).view(B, T), candidate_valid.bool(), torch.float32,
+            )
+            stats["context_usual_std"] = usual.detach().std()
+        return (context, stats)
+
+    def _surrounding_patches(self, H: int, W: int, device) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Index [H*W, D] of the patches around every patch, and which of them exist."""
+        r = self.neighborhood_radius
+        dy, dx = torch.meshgrid(
+            torch.arange(-r, r + 1, device=device), torch.arange(-r, r + 1, device=device),
+            indexing="ij",
+        )
+        offsets = torch.stack([dy.reshape(-1), dx.reshape(-1)], -1)
+        offsets = offsets[offsets.abs().sum(-1) > 0]  # not the patch itself
+        cell = torch.arange(H * W, device=device)
+        y = cell[:, None] // W + offsets[None, :, 0]
+        x = cell[:, None] % W + offsets[None, :, 1]
+        inside = (y >= 0) & (y < H) & (x >= 0) & (x < W)
+        return (y.clamp(0, H - 1) * W + x.clamp(0, W - 1), inside)
+
+    def _neighborhood_scores(
+        self,
+        projected_bank: torch.Tensor,
+        prototype_ids: torch.Tensor,
+        activations: torch.Tensor,
+        candidate_valid: torch.Tensor,
+        source: str,
+        spatial_hw: Tuple[int, int],
+        slots_per_patch: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor], Dict[str, Any]]:
+        """(unary, context, stats, terms) without any contest between concepts.
+
+        projected_bank: [M, E] the source's whole bank, projected and normalised.
+        prototype_ids, activations, candidate_valid: [B, T, N], one per concept slot, in
+        patch order.
+
+        unary_n is an MLP of the prototype alone. For a slot with prototype n in patch p:
+            context = b_n * sum_j a_j (unary_j - typical_j)
+        over every slot j with a prototype other than n in the patches around p, wherever j lies
+        relative to p. b_n is an MLP of the prototype. typical_j is the mean unary score at j's place of the frame (from a table of
+        activation shares, so it always uses the current unary scores). Leaving n out keeps a
+        concept from supporting itself; the detached unary scores keep their own meaning."""
+        with torch.autocast(device_type=activations.device.type, enabled=False):
+            B, T, N = prototype_ids.shape
+            H, W = spatial_hw
+            P, K, frames = H * W, slots_per_patch, B * T
+            bank = projected_bank.float()
+            M = bank.shape[0]
+            # Same token layout as the unary MLP; position 0, activation fixed at its
+            # mean over a patch's slots, so the score depends on the prototype only.
+            fires = bank.new_full((M, 1), 1.0 / float(K))
+            tokens = torch.cat([bank, bank.new_zeros(M, self.pos_dim), fires], dim=-1)
+            unary_bank = self.source_unary_mlps[source](tokens).squeeze(-1).float()
+            weight_bank = self.source_context_beta[source](tokens.detach()).squeeze(-1).float()  # b, [M]
+            known = unary_bank.detach()
+
+            ids = prototype_ids.reshape(frames, P, K)
+            valid = candidate_valid.reshape(frames, P, K).float()
+            fired = activations.reshape(frames, P, K).float().detach().clamp_min(0.0) * valid
+            weights = fired / fired.sum(-1, keepdim=True).clamp_min(_PRIORITY_EPS)
+
+            table = getattr(self, f"place_share_{source}")
+            if self.training:
+                with torch.no_grad():
+                    if (H, W) != self.neighborhood_grid:
+                        raise ValueError(
+                            f"Trained patch grid must be {self.neighborhood_grid}, got {(H, W)}"
+                        )
+                    share = weights.new_zeros(frames, P, M).scatter_add_(2, ids, weights)
+                    rate = max(_CONTEXT_TABLE_RATE, 1.0 / (int(self.context_updates) + 1))
+                    table.lerp_(share.mean(0).to(table.dtype), rate)
+            usual = table.detach().float()  # [P, M]
+            if (H, W) != self.neighborhood_grid:  # another input size: nearest place
+                h, w = self.neighborhood_grid
+                rows = torch.arange(H, device=ids.device) * h // H
+                cols = torch.arange(W, device=ids.device) * w // W
+                usual = usual[(rows[:, None] * w + cols[None]).reshape(-1)]
+            usual_mass = usual.sum(-1)
+            typical = (usual @ known) / usual_mass.clamp_min(_PRIORITY_EPS)  # [P]
+            # How much more salient than usual for its place every slot's concept is.
+            surprise = weights * (known[ids] - typical[None, :, None]) * (usual_mass > 0)[None, :, None]
+
+            around, inside = self._surrounding_patches(H, W, ids.device)  # [P, D]
+            near = surprise[:, around] * inside[None, :, :, None]  # [F, P, D, K]
+            other = ids[:, around][:, :, None] != ids[..., None, None]  # [F, P, K, D, K]
+            scores_around = (near[:, :, None] * other).sum(-1)  # [F, P, K, D]
+            weight = weight_bank[ids]  # [F, P, K]
+            parts = weight[..., None] * scores_around  # exact contribution of every surrounding patch
+            context = parts.sum(-1) * (valid > 0)
+            usable = valid > 0
+            unary = unary_bank[ids] * valid
+            seen = context.detach()[usable] if bool(usable.any()) else context.detach().reshape(-1)
+            stats = {
+                "context_mean": seen.mean(),
+                "context_std": seen.std(unbiased=False),
+                "context_min": seen.min(),
+                "context_max": seen.max(),
+                "total_candidate_weight": fired.sum((1, 2)).mean(),
+                "neighborhood_unary_std": known.std(),
+                # b over concepts; 0 = the surroundings are not used.
+                "neighborhood_beta_mean": weight_bank.detach().mean(),
+                "neighborhood_beta_std": weight_bank.detach().std(),
+                "neighborhood_difference_std": scores_around.std(),
+            }
+            terms = {
+                "context": context,
+                "surroundings": scores_around,
+                "contributions": parts,
+                "weight_maps": weight_bank[:, None].expand(-1, around.shape[1]),
+                "prototype_ids": ids,
+                "activations": fired,
+                "spatial_hw": (H, W),
+                "tau": self.priority_temperature,
+            }
+        return (unary.view(B, T, N), context.view(B, T, N), stats, terms)
+
+    @torch.no_grad()
+    def remember_context_frames(self, source, shares, targets) -> None:
+        """Put this step's frames into the memory, over the oldest ones."""
+        memory_shares = getattr(self, f"context_memory_shares_{source}")
+        memory_targets = getattr(self, f"context_memory_targets_{source}")
+        seen, size = self._context_memory_seen[source], len(memory_shares)
+        rows = (torch.arange(len(shares), device=shares.device) + seen) % size
+        memory_shares[rows] = shares.detach().to(memory_shares.dtype)
+        memory_targets[rows] = targets.detach().to(memory_targets.dtype)
+        self._context_memory_seen[source] = seen + len(shares)
+
+    def _duel_scores(
+        self,
+        projected_bank: torch.Tensor,
+        prototype_ids: torch.Tensor,
+        activations: torch.Tensor,
+        candidate_valid: torch.Tensor,
+        source: str,
+        slots_per_patch: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        """(unary, context, stats, loss terms) from one table of prototype duels.
+
+        projected_bank: [M, E] the source's whole bank, projected and normalised.
+        prototype_ids, activations, candidate_valid: [B, T, N], one per concept slot.
+
+        d_nm = 2 (s_n - s_m) + (q_n.k_m - k_n.q_m) / sqrt(rank) is the log-odds that n
+        beats m, and g = tanh(d / 2) = P(n wins) - P(m wins). d depends on the two
+        prototypes only, so the same pair always duels the same way; what changes
+        between frames is who the opponents are (activation shares).
+            unary_n   = sum_m typical_m g_nm
+            context_n = sum_m (frame_m - typical_m) g_nm
+        The frame shares average to the typical shares over training, so a
+        prototype's context averages 0 over frames: it cannot hold a fixed score.
+        The factor 2 makes g about s_n - s_m for close duels, so strengths loaded
+        from a unary MLP start on the logit scale they were trained at."""
+        with torch.autocast(device_type=activations.device.type, enabled=False):
+            B, T, N = prototype_ids.shape
+            bank = projected_bank.float()
+            M = bank.shape[0]
+            # Same token layout as the unary MLP; position 0, activation fixed at its
+            # mean over a patch's slots. How strongly a concept fires enters only as
+            # log a and as its weight as an opponent.
+            fires = bank.new_full((M, 1), 1.0 / float(slots_per_patch))
+            tokens = torch.cat([bank, bank.new_zeros(M, self.pos_dim), fires], dim=-1)
+            strength = self.source_unary_mlps[source](tokens).squeeze(-1)
+            # q has RMS 1 and k starts near 0: matchups start at 0 but learn at once.
+            q = self._standardise_bank(self.source_factor_query[source](tokens))
+            k = self.source_factor_key[source](tokens)
+            matchup = q @ k.T
+            matchup = (matchup - matchup.T) * self.factor_scale
+            margins = 2.0 * (strength[:, None] - strength[None, :]) + matchup
+            result = torch.tanh(0.5 * margins)
+
+            ids = prototype_ids.reshape(B * T, N)
+            valid = candidate_valid.reshape(B * T, N).float()
+            weights = activations.reshape(B * T, N).float().clamp_min(0.0) * valid
+            slot_shares = weights / weights.sum(-1, keepdim=True).clamp_min(_PRIORITY_EPS)
+            shares = slot_shares.new_zeros(B * T, M).scatter_add(1, ids, slot_shares)
+            typical = getattr(self, f"duel_share_{source}")
+            if self.training:
+                with torch.no_grad():
+                    used = shares.sum(-1) > 0
+                    if bool(used.any()):
+                        rate = max(_CONTEXT_TABLE_RATE, 1.0 / (int(self.context_updates) + 1))
+                        typical.lerp_(shares[used].mean(0).to(typical.dtype), rate)
+            # A copy: the buffer is updated in place by the next training forward.
+            typical = typical.detach().clone().float()
+            total = typical.sum()
+            typical = (
+                typical / total if float(total) > 0 else torch.full_like(typical, 1.0 / M)
+            )
+            unary_bank = result @ typical  # [M]
+            # A frame without activations of this source keeps its unary scores.
+            has_any = (shares.sum(-1, keepdim=True) > 0).to(shares.dtype)
+            context_bank = ((shares - typical) * has_any) @ result.T  # [F, M]
+            unary = (unary_bank[ids] * valid).view(B, T, N)
+            context = (context_bank.gather(1, ids) * valid).view(B, T, N)
+            stats = self._factorized_comparison_stats(
+                q[ids].view(B, T, N, -1), k[ids].view(B, T, N, -1), context,
+                weights.sum(-1).view(B, T), candidate_valid.bool(), torch.float32,
+            )
+            stats["duel_strength_std"] = strength.detach().std()
+            stats["duel_matchup_std"] = matchup.detach().std()
+            stats["duel_unary_std"] = unary_bank.detach().std()
+            terms = {
+                "margins": margins,
+                "prototype_ids": ids,
+                "activations": weights,
+                "shares": shares,
+                "typical": typical,
+                "tau": self.priority_temperature,
+            }
+            if self.training:
+                # Copies: the memory is overwritten in place before the backward pass.
+                filled = min(self._context_memory_seen[source], _CONTEXT_MEMORY_FRAMES)
+                for kind in ("shares", "targets"):
+                    memory = getattr(self, f"context_memory_{kind}_{source}")
+                    terms[f"memory_{kind}"] = memory[:filled].clone()
+        return (unary, context, stats, terms)
+
     def _joint_temporal_modality(self, visual, temporal):
         """Concatenate both modalities inside each activation token, in patch order.
 
@@ -4326,6 +5123,10 @@ class DecoderBlock(nn.Module):
             "projected_prototypes": projected,
             "activations": (weights * valid).permute(0, 1, 4, 2, 3).contiguous(),
             "validity_mask": valid,
+            "prototype_ids": temporal["active_temporal_prototype_indices"]
+            .index_select(2, rows)
+            .index_select(3, cols),
+            "prototype_bank": temporal.get("temporal_prototype_bank"),
         }
 
     @staticmethod
@@ -4369,6 +5170,8 @@ class DecoderBlock(nn.Module):
             )
             for name, modality in proto_sources.items()
         }
+        if self.context_mode in ("relative", "duel", "neighborhood") and self.training:
+            self.context_updates += 1
         B, T, H, W = per["visual"]["patch_priority_distribution"].shape
         device = per["visual"]["patch_priority_distribution"].device
         weight_dtype = self.source_weight_mlp[0].weight.dtype
@@ -4419,6 +5222,10 @@ class DecoderBlock(nn.Module):
             .expand(B, T, H, W, 3)
             .clone()
         )
+        if "temporal" in proto_sources:
+            # Frames where no patch has usable flow (e.g. at a scene cut).
+            has_flow = proto_sources["temporal"]["validity_mask"].bool().flatten(2).any(-1)
+            keep[..., 1] = keep[..., 1] & has_flow[:, :, None, None]
         if self.training and self.enable_position_source and self.position_source_dropout > 0:
             dropped = torch.rand(B, 1, 1, 1, device=device) < self.position_source_dropout
             keep[..., 2] = keep[..., 2] & ~dropped
@@ -4467,6 +5274,18 @@ class DecoderBlock(nn.Module):
         }
         if contexts:
             result["pairwise_context"] = torch.cat(contexts, dim=2)
+        duel_terms = {
+            name: out["duel_terms"] for name, out in per.items() if "duel_terms" in out
+        }
+        if duel_terms:
+            result["duel_terms"] = duel_terms
+        neighborhood_terms = {
+            name: out["neighborhood_terms"]
+            for name, out in per.items()
+            if "neighborhood_terms" in out
+        }
+        if neighborhood_terms:
+            result["neighborhood_terms"] = neighborhood_terms
         if per["visual"].get("factorized_comparison_stats") is not None:
             result["factorized_comparison_stats"] = per["visual"][
                 "factorized_comparison_stats"
@@ -4533,7 +5352,29 @@ class DecoderBlock(nn.Module):
             self.unary_priority_mlp if source is None else self.source_unary_mlps[source]
         )
         ablated = self.ablated_score_terms
-        unary = unary_head(tokens).squeeze(-1)
+        duel_terms = neighborhood_terms = None
+        if self.context_mode in ("relative", "duel", "neighborhood"):
+            modality = modality_outs[0]
+            bank, prototype_ids = modality.get("prototype_bank"), modality.get("prototype_ids")
+            if bank is None or prototype_ids is None:
+                raise ValueError(
+                    f"context_mode={self.context_mode!r} needs prototype_ids and "
+                    f"prototype_bank for the {source} concepts."
+                )
+            proj = self.concept_proto_proj if source == "visual" else self.temporal_proto_proj
+            bank = F.normalize(proj(bank).float(), dim=-1, eps=_PRIORITY_EPS)
+            prototype_ids = prototype_ids.reshape(B, T, N)
+        if self.context_mode == "duel":
+            unary, context, factorized_stats, duel_terms = self._duel_scores(
+                bank, prototype_ids, activations, candidate_valid, source, K
+            )
+            duel_terms["spatial_hw"] = (H, W)
+        elif self.context_mode == "neighborhood":
+            unary, context, factorized_stats, neighborhood_terms = self._neighborhood_scores(
+                bank, prototype_ids, activations, candidate_valid, source, (H, W), K
+            )
+        else:
+            unary = unary_head(tokens).squeeze(-1)
         if "unary" in ablated:
             self._note_ablated_term("unary", unary)
             unary = torch.zeros_like(unary)
@@ -4542,9 +5383,15 @@ class DecoderBlock(nn.Module):
             context = None
             factorized_stats = None
         else:
-            context, factorized_stats = self._factorized_pairwise_context(
-                tokens, activations, candidate_valid, x_coords, y_coords, source=source
-            )
+            if self.context_mode == "relative":
+                context, factorized_stats = self._relative_context(
+                    bank, prototype_ids,
+                    activations, candidate_valid, x_coords, y_coords, source,
+                )
+            elif self.context_mode == "raw":
+                context, factorized_stats = self._factorized_pairwise_context(
+                    tokens, activations, candidate_valid, x_coords, y_coords, source=source
+                )
             if "context" in ablated:
                 self._note_ablated_term("context", self.pairwise_strength * context)
                 context = torch.zeros_like(context)
@@ -4559,9 +5406,11 @@ class DecoderBlock(nn.Module):
         concept_priorities_flat = _masked_softmax(
             priority_logits, candidate_valid, dim=-1
         )
-        if not bool(validity.any(dim=-1).all().item()):
+        # A frame without any usable optical flow has no temporal concept: its temporal
+        # map is all zero and _source_weighted_priority gives that source no weight.
+        if source != "temporal" and not bool(validity.any(dim=-1).all().item()):
             raise ValueError(
-                "Priority softmax requires at least one valid concept prototype for every patch."
+                "Priority softmax requires at least one valid concept prototype in every frame."
             )
         concept_priorities = (
             concept_priorities_flat.view(B, T, H, W, K)
@@ -4596,6 +5445,10 @@ class DecoderBlock(nn.Module):
             )
         if factorized_stats is not None:
             result["factorized_comparison_stats"] = factorized_stats
+        if duel_terms is not None:
+            result["duel_terms"] = duel_terms
+        if neighborhood_terms is not None:
+            result["neighborhood_terms"] = neighborhood_terms
         return result
 
     def _assert_required_visual_prototypes(
@@ -4797,8 +5650,12 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         detach_concept_inputs: bool = False,
         freeze_prototype_projections: bool = False,
         stage3_refine_max_factor: Optional[float] = None,
+        context_mode: str = "raw",
+        visual_bank_sizes: Optional[Dict[str, int]] = None,
+        temporal_bank_size: Optional[int] = None,
     ):
         super().__init__()
+        self.context_mode = str(context_mode)
         if output_activation not in ("sigmoid", "none"):
             raise ValueError("output_activation must be 'sigmoid' or 'none'")
         if not 0.0 <= prototype_spatial_mask_strength <= 1.0:
@@ -4895,6 +5752,17 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                         if stage in _PAIRWISE_PRIORITY_STAGES
                         else None
                     ),
+                    context_mode=self.context_mode,
+                    context_bank_sizes={
+                        "visual": (visual_bank_sizes or {}).get(stage),
+                        "temporal": temporal_bank_size,
+                    },
+                    neighborhood_radius=_NEIGHBORHOOD_RADIUS.get(stage, 1),
+                    # position_prior_resolution is the stage-4 grid; stage 3 is twice as fine.
+                    neighborhood_grid=tuple(
+                        int(size) * (2 if stage == "stage3" else 1)
+                        for size in position_prior_resolution
+                    ),
                 )
                 for stage, channels in self.stage_channels.items()
             }
@@ -4956,6 +5824,14 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         self.stage3_refine_max_factor = value
         if "stage3" in self.fusion_blocks:
             self.fusion_blocks["stage3"].refine_max_factor = value
+
+    def remember_context_frames(self, stage_terms, saliency_maps) -> None:
+        """Store the current frames for context_loss (call after computing it)."""
+        for stage, sources in stage_terms.items():
+            for source, terms in sources.items():
+                self.fusion_blocks[stage].remember_context_frames(
+                    source, terms["shares"], _context_targets(terms, saliency_maps)
+                )
 
     def _fuse_main_and_side_logits(
         self,
@@ -5067,6 +5943,8 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
         stage_patch_priority_distributions: Dict[str, torch.Tensor] = {}
         stage_patch_priority_gates: Dict[str, torch.Tensor] = {}
         stage_patch_priority_gates_raw: Dict[str, torch.Tensor] = {}
+        stage_duel_terms: Dict[str, Dict[str, Dict[str, torch.Tensor]]] = {}
+        stage_neighborhood_terms: Dict[str, Dict[str, Dict[str, Any]]] = {}
         decoded_stage_volumes: Optional[Dict[str, torch.Tensor]] = (
             {} if return_details else None
         )
@@ -5129,6 +6007,10 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
                     else None
                 ),
             )
+            if "duel_terms" in mask_outputs:
+                stage_duel_terms[stage] = mask_outputs["duel_terms"]
+            if "neighborhood_terms" in mask_outputs:
+                stage_neighborhood_terms[stage] = mask_outputs["neighborhood_terms"]
             if "patch_priority_gate_raw" in mask_outputs:
                 stage_patch_priority_gates_raw[stage] = mask_outputs["patch_priority_gate_raw"]
             if "patch_priority_distribution" in mask_outputs:
@@ -5324,7 +6206,33 @@ class ConceptGatedMultiScaleSaliencyDecoder(nn.Module):
             "stage_patch_priority_gates_raw": stage_patch_priority_gates_raw,
             "stage3_refine_max_factor": self.stage3_refine_max_factor,
         }
+        if stage_duel_terms:
+            # Removed by the model, which turns it into duel_loss and context_loss.
+            out["stage_duel_terms"] = stage_duel_terms
+        if stage_neighborhood_terms:
+            # Removed by the model, which turns it into context_loss / context_accuracy.
+            out["stage_neighborhood_terms"] = stage_neighborhood_terms
         if return_details:
+            if stage_neighborhood_terms:
+                # surroundings: [F, H*W, K, D] a_j (unary_j - typical_j) per surrounding patch.
+                # contributions: the same times b_n; they add up to the contextual score.
+                # weight_maps: b_n [M, D], the same for all D surrounding places.
+                out["stage_context_parts"] = {
+                    stage: {
+                        name: {
+                            key: terms[key].detach()
+                            for key in ("surroundings", "contributions", "weight_maps", "prototype_ids")
+                        }
+                        for name, terms in sources.items()
+                    }
+                    for stage, sources in stage_neighborhood_terms.items()
+                }
+            if stage_duel_terms:
+                # d_nm per stage and source: log-odds that prototype n beats m.
+                out["stage_duel_margins"] = {
+                    stage: {name: terms["margins"].detach() for name, terms in sources.items()}
+                    for stage, sources in stage_duel_terms.items()
+                }
             out["stage_concept_volumes"] = stage_concept_volumes
             out["stage_feature_volumes"] = stage_feature_volumes
             out["stage_gates"] = stage_gates
@@ -5372,7 +6280,7 @@ def ablate_gate_sources(model, sources) -> Iterator[None]:
             block.ablated_sources = value
 
 # Terms of a concept token's priority logit,
-#   z = (unary + lambda * context) / tau + log a,
+#   z = (unary + lambda * context) / tau + log a   (lambda = 1 for "duel" and "neighborhood"),
 # that ablate_score_terms can remove. "context" exists only at pairwise stages.
 SCORE_TERMS = ("unary", "context", "activation")
 

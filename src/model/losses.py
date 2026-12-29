@@ -2112,6 +2112,8 @@ def compute_total_loss(
     priority_loss_weight: Optional[float] = None,
     lambda_projection_isometry: float = 0.0,
     lambda_stage3_dependency: float = 0.0,
+    lambda_duel: float = 0.0,
+    lambda_context: float = 0.0,
     undilute_stage4_terms: Tuple[str, ...] = ("appearance", "anchor"),
 ) -> Dict[str, Union[torch.Tensor, None]]:
     """
@@ -2119,6 +2121,8 @@ def compute_total_loss(
 
     L = existing saliency losses
       + priority_map_loss_weight * mean(Stage3, Stage4 patch-priority KL)
+      + lambda_duel * duel_loss         (context_mode="duel", training only)
+      + lambda_context * context_loss   (context_mode="duel", training only)
     """
     if priority_loss_weight is not None:
         priority_map_loss_weight = float(priority_loss_weight)
@@ -2278,6 +2282,15 @@ def compute_total_loss(
     stage3_dependency = model_out.get("stage3_dependency_loss")
     if torch.is_tensor(stage3_dependency):
         loss_total = loss_total + lambda_stage3_dependency * stage3_dependency
+    # Present only while training a context_mode="duel" model (see model.duel_loss).
+    duel = model_out.get("duel_loss")
+    if torch.is_tensor(duel):
+        loss_total = loss_total + lambda_duel * duel
+    # Same prototype, two frames: higher contextual score where it is more salient
+    # (see model.context_loss).
+    context = model_out.get("context_loss")
+    if torch.is_tensor(context):
+        loss_total = loss_total + lambda_context * context
 
     result = {
         "loss_total": loss_total,
@@ -2331,4 +2344,10 @@ def compute_total_loss(
             result[key] = value
     if torch.is_tensor(stage3_dependency):
         result["loss_stage3_dependency"] = stage3_dependency
+    if torch.is_tensor(duel):
+        result["loss_duel"] = duel
+        result["duel_accuracy"] = model_out["duel_accuracy"]
+    if torch.is_tensor(context):
+        result["loss_context"] = context
+        result["context_accuracy"] = model_out["context_accuracy"]
     return result

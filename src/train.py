@@ -10,6 +10,7 @@ the model's temporal encoder stays live on every forward.
 """
 
 import argparse
+import copy
 import os
 import json
 from pathlib import Path
@@ -100,8 +101,7 @@ TRAIN_START_STRIDES = {"dhf1k": 1, "ucfsports": 1, "dada2000": 16}
 TRAIN_START_STRIDE = 1
 
 INITIAL_EPOCHS = 200
-FINETUNE_EPOCHS = 200
-RESUME_EPOCHS = 100
+FINETUNE_EPOCHS = 100
 BATCH_SIZE = 4  # effective optimizer batch size
 FREEZE_BACKBONE = False
 # When fine-tuning the backbone, use a smaller per-forward micro-batch and accumulate
@@ -134,21 +134,28 @@ VISUAL_INIT_MODE = "embedding_mean"  # or "feature_mean"
 VISUAL_INIT_WARMSTART_STEPS = 300
 VISUAL_INIT_WARMSTART_BATCH_SIZE = 2048
 VISUAL_INIT_WARMSTART_LR = 1e-3
-# Anchors during training: replay CE (reference patch -> own cluster's prototype) and an
+# Anchors during train ing: replay CE (reference patch -> own cluster's prototype) and an
 # L2 pull of prototype j toward the encoded mean of cluster j. 0 disables.
 VISUAL_ANCHOR_WEIGHT = 0.1
 VISUAL_ANCHOR_PROTO_WEIGHT = 0.1
 VISUAL_ANCHOR_POOL_PER_CLUSTER = 32
 VISUAL_ANCHOR_BATCH_SIZE = 512
 LR = 5e-5
-FINETUNE_LR = 5e-5
+FINETUNE_LR = 5e-6
 WEIGHT_DECAY = 1e-4
 NUM_WORKERS = 4
 SEED = 42
 OUTPUT_DIR = "training_outputs"
 CKPTS_DIR = os.path.join(OUTPUT_DIR, "ckpts")
 MAP_SAVE_INTERVAL = 1000
-VAL_EVERY_N_EPOCHS = 1
+# Validation passes. Finetune runs (also when resumed): every epoch.
+# Other runs: epoch 1 and every VAL_EARLY_EVERY_N_EPOCHS epochs up to
+# VAL_EARLY_UNTIL_EPOCH, then every VAL_EVERY_N_EPOCHS epochs, then every epoch
+# from VAL_EVERY_EPOCH_FROM on.
+VAL_EARLY_UNTIL_EPOCH = 100
+VAL_EARLY_EVERY_N_EPOCHS = 10
+VAL_EVERY_N_EPOCHS = 3
+VAL_EVERY_EPOCH_FROM = 150
 VAL_METRICS_CSV_COLUMNS = (
     "Epoch_no",
     "Val Loss",
@@ -172,8 +179,11 @@ TEMPORAL_CONCEPTS_ON = True
 DHF1K_TEMPORAL_CACHE_DIR = (
     "/data/quantization/zaima/videosal_datasets/dhf1k/cached_temporal_feats"
 )
-DHF1K_TEMPORAL_CLUSTER_DIR = "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters"
-DHF1K_TEMPORAL_EXPECTED_CLUSTERS = 1034
+TEMPORAL_CLUSTER_ROOT = "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters"
+# The same 1034 clusters are in farenback/ and dis_medium/ (reassign_temporal_cache.py
+# --output-bank); only the member patches differ, so either fits every DHF1K flow cache.
+DHF1K_TEMPORAL_CLUSTER_DIR = os.path.join(TEMPORAL_CLUSTER_ROOT, "farenback")
+DHF1K_TEMPORAL_EXPECTED_CLUSTERS = 1048
 TEMPORAL_CACHE_DIR = DHF1K_TEMPORAL_CACHE_DIR
 TEMPORAL_CLUSTER_DIR = DHF1K_TEMPORAL_CLUSTER_DIR
 TEMPORAL_TOP_K = 3  # None inherits MODEL_TOP_K.
@@ -189,6 +199,19 @@ TEMPORAL_LOSS_WEIGHTS = {
 }
 MODEL_TOP_K = 3  # Shared by train/eval; recorded in new checkpoints.
 MASK_ONLY_DECODER = True 
+# Contextual score at stages 3/4. "relative": how a concept compares with the frame's
+# other activated concepts minus how it usually compares, so it cannot repeat the
+# unary score. "raw": the earlier comparison. "duel": the unary and the contextual
+# score are both read from one table of prototype duels (typical opponents / this
+# frame's opponents minus typical), trained with DUEL_LOSS_WEIGHT. "neighborhood": no arena;
+# b(concept) x sum of a_j x (unary score of a surrounding concept - what is typical at its
+# place), wherever the neighbour lies, trained with lambda_context. Saved in the checkpoint's model_config,
+# so evaluation.py applies it automatically. A resumed run must use its own mode.
+# Default for --context-mode.
+CONTEXT_MODE = "neighborhood"
+# context_mode="duel" only: weight of the loss that makes the more salient of two
+# concepts in a frame win their duel. Default for --duel-loss-weight.
+DUEL_LOSS_WEIGHT = 1.0
 
 # Last-slice residual priority masking at stages3/4:
 # guided_last = base_last * ((1 - strength) + strength * priority_mask)
@@ -196,7 +219,7 @@ PROTOTYPE_SPATIAL_MASK_STRENGTH = 1.0
 # Residual unary mask strength at stage1/stage2 (after refine):
 # guided_last = decoded_base_last * ((1 - s) + s * priority_mask_last)
 FINE_UNARY_MASK_STRENGTH = 1.0
-# When False: stage2 fused = prev_scale * prev_up (no stage2 backbone/FiLM
+# When False: stage2 fused = prev_scale  * prev_up (no stage2 backbone/FiLM
 # addition into the decode stream). Mask scoring still uses stage2 FiLM features.
 # Non-parameter flag; same checkpoint loads for controlled comparison.
 STAGE2_BACKBONE_FUSION_ENABLED = True
@@ -209,6 +232,8 @@ PRIORITY_LOSS_WEIGHT = PRIORITY_MAP_LOSS_WEIGHT
 # STAGE3_DEPENDENCY_MAX_FACTOR away (either way) from the stage-4 cell covering
 # them. Never used in the initial phase; a resumed run keeps whatever its
 # checkpoint recorded.
+# Set STAGE3_DEPENDENCY_WEIGHT to 0 and STAGE3_DEPENDENCY_MAX_FACTOR to None to 
+# disable the stage3 dependency loss
 STAGE3_DEPENDENCY_WEIGHT = 1.0
 STAGE3_DEPENDENCY_MAX_FACTOR = 2.0
 
@@ -280,6 +305,11 @@ LOSS_LAMBDA = {
     "priority_map_loss_weight": PRIORITY_MAP_LOSS_WEIGHT,
     "priority_loss_weight": PRIORITY_MAP_LOSS_WEIGHT,
     "patch_from_logits": False,
+    # Set from --duel-loss-weight; does nothing unless context_mode="duel".
+    "lambda_duel": DUEL_LOSS_WEIGHT,
+    # Same prototype: higher contextual score where it is more salient. Used by
+    # context_mode="neighborhood" (two patches of a frame) and "duel" (two frames).
+    "lambda_context": 1.0,
     # Deep supervision on per-stage decoder side outputs (training only).
     "side_stage_weights": {
         "stage1": 0.20,
@@ -288,7 +318,6 @@ LOSS_LAMBDA = {
         "stage4": 0.05,
     },
 }
-
 
 
 def configure_dataset(dataset: str, bank_source: str = DEFAULT_BANK_SOURCE) -> None:
@@ -325,7 +354,8 @@ def configure_dataset(dataset: str, bank_source: str = DEFAULT_BANK_SOURCE) -> N
     # ... cluster banks follow --bank-source.
     if bank_source == "dataset" and dataset != "dhf1k":
         VISUAL_CLUSTER_DIR = dataset_path(str(DHF1K_VISUAL_CLUSTER_DIR), dataset)
-        TEMPORAL_CLUSTER_DIR = dataset_path(DHF1K_TEMPORAL_CLUSTER_DIR, dataset)
+        # Other datasets keep their bank directly in temporal_clusters/.
+        TEMPORAL_CLUSTER_DIR = dataset_path(TEMPORAL_CLUSTER_ROOT, dataset)
         TEMPORAL_EXPECTED_CLUSTERS = None  # read from the bank manifest
         STAGE4_NUM_CONCEPTS = None  # resolved from the visual bank manifest
     else:
@@ -434,6 +464,7 @@ def get_model_kwargs(
         "saliency_hidden_dim": 256,
         "top_k": MODEL_TOP_K,
         "mask_only_decoder": MASK_ONLY_DECODER,
+        "context_mode": CONTEXT_MODE,
         "output_activation": "none",
         "return_details": True,
         "visual_concept_residual_weight": 1.0,
@@ -681,6 +712,8 @@ def _effective_loss_lambda(epoch: Optional[int] = None) -> dict:
             "lambda_similarity",
             "priority_map_loss_weight",
             "priority_loss_weight",
+            "lambda_duel",
+            "lambda_context",
         ):
             loss_lambda[key] = 0.0
         loss_lambda["side_stage_weights"] = {
@@ -1213,7 +1246,7 @@ def _cached_temporal_view(
 
 
 def _parse_args() -> argparse.Namespace:
-    global TRAIN_START_STRIDE
+    global TRAIN_START_STRIDE, CONTEXT_MODE
     # --dataset first: it sets the dataset/temporal defaults used below.
     configure_dataset(*_parse_dataset_arg())
     parser = argparse.ArgumentParser(description="Train ExplainableSaliency model.")
@@ -1266,8 +1299,9 @@ def _parse_args() -> argparse.Namespace:
         help=(
             "Training phase: 'initial' trains for 200 epochs from scratch; "
             "'finetune' loads model weights and trains for 100 epochs with "
-            "finetune hyperparameters; 'resume' loads model weights and trains "
-            "for 100 epochs using the LR and weight decay stored in the checkpoint."
+            "finetune hyperparameters; 'resume' continues an interrupted run: it "
+            "restores model, optimizer, LR schedule, epoch count and history, and "
+            "trains the epochs that run still had left."
         ),
     )
     parser.add_argument(
@@ -1275,6 +1309,26 @@ def _parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Path to a checkpoint file (required when --phase finetune or resume).",
+    )
+    parser.add_argument(
+        "--extra-epochs",
+        type=int,
+        default=None,
+        help="--phase resume with a finished run only: train this many more epochs, with a "
+             "new cosine LR schedule (see --extra-lr). Everything else continues.",
+    )
+    parser.add_argument(
+        "--extra-lr",
+        type=float,
+        default=None,
+        help="Starting LR of --extra-epochs. Default: the checkpoint's LR. A much higher "
+             "one undoes training (5e-5 after a run that ended at 1e-6 cost 0.07 CC).",
+    )
+    parser.add_argument(
+        "--allow-loss-change",
+        action="store_true",
+        help="--phase resume only: continue even if loss weights or model settings "
+             "differ from the checkpoint's (the current ones are used).",
     )
     parser.add_argument(
         "--gpu",
@@ -1345,6 +1399,25 @@ def _parse_args() -> argparse.Namespace:
             f"cluster j. 0 disables. Default: {VISUAL_ANCHOR_PROTO_WEIGHT}."
         ),
     )
+    parser.add_argument(
+        "--context-mode",
+        choices=("raw", "relative", "duel", "neighborhood"),
+        default=CONTEXT_MODE,
+        help="Contextual score. raw: the earlier comparison. relative: minus how the concept "
+             "usually compares. duel: unary and contextual score both come from prototype "
+             "duels. Fine-tuning a raw checkpoint with relative or duel (or a relative one "
+             "with duel) keeps all weights except the contextual-score heads; relative also "
+             "restarts lambda, duel has none. neighborhood: no arena, uses the unary scores of "
+             "the surrounding concepts; starts from a raw or relative checkpoint. "
+             f"Default: {CONTEXT_MODE}.",
+    )
+    parser.add_argument(
+        "--duel-loss-weight",
+        type=float,
+        default=DUEL_LOSS_WEIGHT,
+        help="--context-mode duel only: weight of the duel loss (the more salient of two "
+             f"concepts in a frame should win). Default: {DUEL_LOSS_WEIGHT}.",
+    )
     parser.add_argument("--window-len", type=int, default=WINDOW_LEN)
     parser.add_argument(
         "--train-start-stride",
@@ -1414,10 +1487,21 @@ def _parse_args() -> argparse.Namespace:
     if args.train_start_stride < 1:
         parser.error("--train-start-stride must be >= 1.")
     TRAIN_START_STRIDE = int(args.train_start_stride)
+    CONTEXT_MODE = args.context_mode
+    if not math.isfinite(args.duel_loss_weight) or args.duel_loss_weight < 0:
+        parser.error("--duel-loss-weight must be finite and nonnegative.")
+    LOSS_LAMBDA["lambda_duel"] = float(args.duel_loss_weight)
     if args.phase in ("finetune", "resume") and not args.checkpoint:
         parser.error(
             f"{args.phase.capitalize()} (--phase {args.phase}) requires --checkpoint <path>."
         )
+    if args.extra_epochs is not None and (args.phase != "resume" or args.extra_epochs < 1):
+        parser.error("--extra-epochs needs --phase resume and a value >= 1.")
+    if args.extra_lr is not None:
+        if args.extra_epochs is None:
+            parser.error("--extra-lr needs --extra-epochs.")
+        if not math.isfinite(args.extra_lr) or args.extra_lr <= 0:
+            parser.error("--extra-lr must be finite and positive.")
     if args.visual_cluster_max_patches_per_prototype < 0:
         parser.error("--visual-cluster-max-patches-per-prototype must be >= 0.")
     if args.visual_cluster_seed < 0:
@@ -1748,6 +1832,135 @@ def _optimizer_hparams_from_checkpoint(
     lr = float(param_groups[0]["lr"])
     weight_decay = float(param_groups[0].get("weight_decay", WEIGHT_DECAY))
     return lr, weight_decay
+
+
+def _runs_validation(epoch: int, every_epoch: bool = False) -> bool:
+    if every_epoch or epoch >= VAL_EVERY_EPOCH_FROM:
+        return True
+    if epoch <= VAL_EARLY_UNTIL_EPOCH:
+        return epoch == 1 or epoch % VAL_EARLY_EVERY_N_EPOCHS == 0
+    return (epoch - VAL_EARLY_UNTIL_EPOCH) % VAL_EVERY_N_EPOCHS == 0
+
+
+def _resume_epochs(
+    checkpoint: dict, checkpoint_path: str, extra_epochs: Optional[int] = None
+) -> Tuple[int, int]:
+    """(epochs already trained, epoch to stop at).
+
+    Without extra_epochs: the rest of the checkpoint's LR schedule. With it: that many
+    epochs after a finished schedule. The schedule of such an extension counts from its
+    own start, so its position can be behind 'epoch'."""
+    schedule = checkpoint.get("scheduler_state_dict")
+    if not isinstance(schedule, dict) or "T_max" not in schedule or "epoch" not in checkpoint:
+        raise ValueError(
+            f"Resume checkpoint '{checkpoint_path}' must contain 'epoch' and "
+            "'scheduler_state_dict'."
+        )
+    done = int(checkpoint["epoch"])
+    left = int(schedule["T_max"]) - int(schedule["last_epoch"])
+    if left > 0:
+        if extra_epochs is not None:
+            raise ValueError(
+                f"'{checkpoint_path}' (epoch {done}) still has {left} epochs of its run left; "
+                "resume it without --extra-epochs first."
+            )
+        return done, done + left
+    if extra_epochs is None:
+        raise ValueError(
+            f"'{checkpoint_path}' is from the end of its run (epoch {done} of {done}). "
+            "To train past it, add --extra-epochs N (and optionally --extra-lr); "
+            "--phase finetune starts a new run with the stage 3-4 constraint instead."
+        )
+    return done, done + extra_epochs
+
+
+def _restore_optimizer(
+    optimizer: torch.optim.Optimizer, checkpoint: dict, checkpoint_path: str
+) -> None:
+    """Load the optimizer state; load_state_dict itself does not compare shapes."""
+    saved = checkpoint["optimizer_state_dict"]
+    params = [p for group in optimizer.param_groups for p in group["params"]]
+    ids = [i for group in saved["param_groups"] for i in group["params"]]
+    if len(ids) != len(params) or any(
+        i in saved["state"] and saved["state"][i]["exp_avg"].shape != param.shape
+        for i, param in zip(ids, params)
+    ):
+        raise ValueError(
+            f"The optimizer state in '{checkpoint_path}' does not fit this model's "
+            "trainable parameters, so the run cannot be continued."
+        )
+    optimizer.load_state_dict(saved)
+
+
+# model_config entries that do not change what is trained; the banks behind the two
+# folders are checked by fingerprint.
+_RESUME_IGNORED_CONFIG = (
+    "temporal_cache_dir",
+    "visual_cluster_dir",
+    "pretrained_backbone",
+    "backbone_gradient_checkpointing",
+    "return_details",
+)
+
+
+def _check_resume_settings(
+    checkpoint: dict, model_kwargs: Dict[str, Any], checkpoint_path: str, allow_change: bool
+) -> bool:
+    """Stop if the loss weights or model settings are not the ones trained with.
+
+    True if they are unchanged (or not recorded), so earlier val losses still compare."""
+    saved_config = checkpoint.get("model_config") or {}
+    pairs = [
+        (key, saved_config[key], value)
+        for key, value in model_kwargs.items()
+        if key in saved_config and key not in _RESUME_IGNORED_CONFIG
+    ]
+    pairs += [
+        (key, checkpoint[key], value)
+        for key, value in (("dataset", DATASET), ("bank_source", BANK_SOURCE))
+        if key in checkpoint
+    ]
+    saved_loss = checkpoint.get("loss_lambda")
+    if saved_loss is None:
+        print(
+            f"WARNING: {checkpoint_path} does not record its loss weights, so they cannot "
+            "be checked. Make sure LOSS_LAMBDA in train.py is what this run was trained "
+            f"with. Now: {LOSS_LAMBDA}",
+            flush=True,
+        )
+    else:
+        pairs += [
+            (key, saved_loss.get(key), LOSS_LAMBDA.get(key))
+            for key in sorted(set(saved_loss) | set(LOSS_LAMBDA))
+        ]
+    changed = [f"{key}: checkpoint={old!r} now={new!r}" for key, old, new in pairs if old != new]
+    if not changed:
+        return True
+    message = f"Settings differ from {checkpoint_path}:\n  " + "\n  ".join(changed)
+    if not allow_change:
+        raise ValueError(
+            message + "\nRestore them in train.py / on the command line, or pass "
+            "--allow-loss-change to continue with the current ones."
+        )
+    print(f"WARNING: {message}\nContinuing with the current ones.", flush=True)
+    return False
+
+
+def _rng_state(device: torch.device) -> Dict[str, Any]:
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    }
+
+
+def _restore_rng_state(state: Dict[str, Any], device: torch.device) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda" and state["cuda"] is not None:
+        torch.cuda.set_rng_state(state["cuda"], device)
 
 
 def _init_saliency_head_prior_bias(model: ExplainableVidSalModel) -> None:
@@ -2084,6 +2297,24 @@ def _print_decoder_priority_debug(
                     f"spatial_freq_weight_mean={float(stats.get('spatial_frequency_weights', float('nan'))):.4f} | "
                     f"rank={float(stats.get('factorized_rank', float('nan'))):.0f}"
                 )
+                if "neighborhood_beta_std" in stats:
+                    # beta near 0: the contextual score is not used.
+                    print(
+                        f"DEBUG neighborhood [{stage}, visual] | "
+                        f"beta mean={float(stats['neighborhood_beta_mean']):.4f} "
+                        f"std={float(stats['neighborhood_beta_std']):.4f} | "
+                        f"unary_std={float(stats['neighborhood_unary_std']):.4f} | "
+                        f"surroundings-typical std={float(stats['neighborhood_difference_std']):.4f} | "
+                        f"context_std={float(stats['context_std']):.4f}"
+                    )
+                if "duel_strength_std" in stats:
+                    # Matchup near 0: the duels are just a fixed ranking of concepts.
+                    print(
+                        f"DEBUG duels [{stage}, visual] | "
+                        f"strength_std={float(stats['duel_strength_std']):.4f} | "
+                        f"matchup_std={float(stats['duel_matchup_std']):.4f} | "
+                        f"unary_std={float(stats['duel_unary_std']):.4f}"
+                    )
 
 
 def _print_patch_priority_diagnostics(model_out: dict) -> None:
@@ -2430,6 +2661,12 @@ def train_one_epoch(
     metric_averager = MetricAverager()
     appearance_acc = _new_appearance_epoch_accumulator()
     accum_steps = _grad_accum_steps()
+    duel_sums = {
+        "loss_duel": [0.0, 0],
+        "duel_accuracy": [0.0, 0],
+        "loss_context": [0.0, 0],
+        "context_accuracy": [0.0, 0],
+    }
     optimizer.zero_grad(set_to_none=True)
 
     pbar = tqdm(
@@ -2610,6 +2847,16 @@ def train_one_epoch(
 
         running_loss += loss.item() * accum_steps
         num_batches += 1
+        if (CONTEXT_MODE in ("duel", "neighborhood") and LOSS_LAMBDA["lambda_context"] > 0
+                and not torch.is_tensor(loss_dict.get("loss_context"))):
+            raise RuntimeError("lambda_context > 0 but the contextual loss was not computed: "
+                               "model/model.py or model/losses.py is an old version.")
+        for key, entry in duel_sums.items():
+            if torch.is_tensor(loss_dict.get(key)):
+                value = float(loss_dict[key].detach())
+                if math.isfinite(value):  # accuracy is NaN if a batch has no pairs
+                    entry[0] += value
+                    entry[1] += 1
 
         pbar.set_postfix(loss=f"{loss.item():.4f}")
 
@@ -2631,6 +2878,22 @@ def train_one_epoch(
     mean_loss = running_loss / max(num_batches, 1)
     appearance_stats = _finalize_appearance_epoch_stats(appearance_acc)
     _print_appearance_coverage_summary(epoch, appearance_stats)
+    if duel_sums["context_accuracy"][1]:
+        print(
+            f"Context epoch {epoch}: "
+            f"loss={duel_sums['loss_context'][0] / duel_sums['loss_context'][1]:.4f} | "
+            f"accuracy={duel_sums['context_accuracy'][0] / duel_sums['context_accuracy'][1]:.4f} "
+            f"(0.5 = chance) | weight={LOSS_LAMBDA['lambda_context']}",
+            flush=True,
+        )
+    if duel_sums["duel_accuracy"][1]:
+        print(
+            f"Duels epoch {epoch}: "
+            f"loss={duel_sums['loss_duel'][0] / duel_sums['loss_duel'][1]:.4f} | "
+            f"accuracy={duel_sums['duel_accuracy'][0] / duel_sums['duel_accuracy'][1]:.4f} "
+            "(0.5 = chance)",
+            flush=True,
+        )
     if feature_cache is not None:
         delta = {
             k: int(v) - int(reference_stats_before.get(k, 0))
@@ -2709,6 +2972,7 @@ def validate_one_epoch(
         leave=False,
         disable=not SHOW_PROGRESS_BAR,
     )
+    context_accuracies: List[float] = []
     for batch_idx, batch in enumerate(pbar):
         (
             video_filenames,
@@ -2772,6 +3036,9 @@ def validate_one_epoch(
             batch_loss = loss_dict["loss_total"].item()
         running_loss += batch_loss
         num_batches += 1
+        accuracy = model_out.get("context_accuracy")
+        if torch.is_tensor(accuracy) and math.isfinite(float(accuracy)):
+            context_accuracies.append(float(accuracy))
 
         metric_dict, valid_count = _compute_batch_metrics_excluding_empty_fixations(
             model_out,
@@ -2793,6 +3060,13 @@ def validate_one_epoch(
         del model_out, loss_dict, rgb_batch, sal_batch, fix_batch
 
     mean_loss = running_loss / max(num_batches, 1)
+    if context_accuracies:
+        # Same prototype, two patches of a frame: is the more salient one scored higher?
+        print(
+            f"Context validation epoch {epoch}: "
+            f"accuracy={sum(context_accuracies) / len(context_accuracies):.4f} (0.5 = chance)",
+            flush=True,
+        )
     return mean_loss, metric_averager.mean(), None
 
 
@@ -2802,6 +3076,8 @@ def main() -> None:
     is_resume = args.phase == "resume"
     loads_checkpoint = is_finetune or is_resume
     train_weight_decay = WEIGHT_DECAY
+    start_epoch = 0  # epochs already trained; only a resumed run starts later
+    checkpoint = None
 
     if is_finetune:
         num_epochs = FINETUNE_EPOCHS
@@ -2809,10 +3085,18 @@ def main() -> None:
         scheduler_t_max = FINETUNE_EPOCHS
         scheduler_eta_min = 1e-7
     elif is_resume:
-        num_epochs = RESUME_EPOCHS
-        train_lr = LR
-        scheduler_t_max = RESUME_EPOCHS
-        scheduler_eta_min = 1e-6
+        checkpoint = _read_checkpoint(args.checkpoint)
+        start_epoch, num_epochs = _resume_epochs(
+            checkpoint, args.checkpoint, args.extra_epochs
+        )
+        train_lr, train_weight_decay = _optimizer_hparams_from_checkpoint(
+            checkpoint, args.checkpoint
+        )
+        if args.extra_lr is not None:
+            train_lr = args.extra_lr
+        scheduler_t_max = num_epochs
+        # Never above the starting LR, or the schedule would rise.
+        scheduler_eta_min = min(train_lr, float(checkpoint["scheduler_state_dict"]["eta_min"]))
     else:
         num_epochs = INITIAL_EPOCHS
         train_lr = LR
@@ -2832,7 +3116,12 @@ def main() -> None:
     print(f"Using single device: {device} (gpu={args.gpu})")
     if is_resume:
         print(
-            f"Training phase: {args.phase} | epochs={num_epochs} | lr/weight_decay=<from checkpoint>"
+            f"Training phase: {args.phase} | epochs {start_epoch + 1}-{num_epochs} | "
+            + (
+                "optimizer and LR schedule from the checkpoint"
+                if args.extra_epochs is None
+                else f"optimizer from the checkpoint, new LR schedule from {train_lr:.1e}"
+            )
         )
     else:
         print(
@@ -2989,9 +3278,33 @@ def main() -> None:
     # Immutable stage4 appearance bank must be loaded/compatible before any batch.
     _verify_stage4_patch_cluster_bank(model)
 
-    checkpoint = None
     if loads_checkpoint:
-        checkpoint = _read_checkpoint(args.checkpoint)
+        if checkpoint is None:
+            checkpoint = _read_checkpoint(args.checkpoint)
+        trained_mode = (checkpoint.get("model_config") or {}).get("context_mode", "raw")
+        if trained_mode != CONTEXT_MODE:
+            # Allowed (finetune only): raw -> relative, raw or relative -> duel or neighborhood.
+            if is_resume or CONTEXT_MODE == "raw" or trained_mode in ("duel", "neighborhood"):
+                raise ValueError(
+                    f"{args.checkpoint} was trained with context_mode={trained_mode!r}; "
+                    f"use --context-mode {trained_mode} to continue from it."
+                )
+            print(
+                f"Contextual score changes: {trained_mode!r} -> {CONTEXT_MODE!r}. "
+                + (
+                    "The unary MLP becomes the duel strength, the matchup heads start "
+                    "fresh, the typical shares start empty and fill during training; "
+                    "all other weights are kept."
+                    if CONTEXT_MODE == "duel"
+                    else "The arena is dropped; the unary scores and all other weights are "
+                    "kept; the contextual score starts at 0 (beta = 0) and is learned."
+                    if CONTEXT_MODE == "neighborhood"
+                    else "The concept co-occurrence tables start empty and fill during "
+                    "training; the contextual-score heads and lambda start fresh, all "
+                    "other weights are kept."
+                ),
+                flush=True,
+            )
         bank_swap = is_finetune and BANK_SOURCE == "dataset" and checkpoint.get(
             "bank_source", "dhf1k"
         ) != "dataset"
@@ -3041,13 +3354,6 @@ def main() -> None:
                 checkpoint_path=args.checkpoint,
             )
         if is_resume:
-            train_lr, train_weight_decay = _optimizer_hparams_from_checkpoint(
-                checkpoint, args.checkpoint
-            )
-            print(
-                f"Resume optimizer hyperparameters from checkpoint | "
-                f"lr={train_lr:.1e} | weight_decay={train_weight_decay:.1e}"
-            )
             # Bank already loaded from disk; re-confirm after weight restore.
             _verify_stage4_patch_cluster_bank(model)
     else:
@@ -3072,6 +3378,14 @@ def main() -> None:
                 )
         with torch.no_grad():
             _init_saliency_head_prior_bias(model)
+
+    if checkpoint is not None and CONTEXT_MODE == "relative" and trained_mode == "raw":
+        model.reset_context_heads()
+    print(
+        f"Contextual score: context_mode={CONTEXT_MODE}"
+        + (f" | duel_loss_weight={args.duel_loss_weight}" if CONTEXT_MODE == "duel" else ""),
+        flush=True,
+    )
 
     # Stage-3 dependency loss: on for finetune, restored from the checkpoint for
     # resume, and never touched for initial (model and losses stay as before).
@@ -3108,6 +3422,11 @@ def main() -> None:
             flush=True,
         )
 
+    if is_resume:
+        same_settings = _check_resume_settings(
+            checkpoint, model_kwargs, args.checkpoint, args.allow_loss_change
+        )
+
     if not FREEZE_BACKBONE:
         print(
             "Backbone fine-tuning enabled | "
@@ -3129,12 +3448,26 @@ def main() -> None:
         T_max=scheduler_t_max,
         eta_min=scheduler_eta_min,
     )
+    if is_resume:
+        # After the scheduler exists: creating it sets the LR for epoch 1.
+        _restore_optimizer(optimizer, checkpoint, args.checkpoint)
+        if args.extra_epochs is None:
+            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        else:
+            for group in optimizer.param_groups:
+                group["lr"] = group["initial_lr"] = train_lr
+            scheduler_t_max = args.extra_epochs
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=scheduler_t_max, eta_min=scheduler_eta_min
+            )
     print(
         f"Optimizer | lr={optimizer.param_groups[0]['lr']:.1e} | "
         f"weight_decay={optimizer.param_groups[0]['weight_decay']:.1e} | "
         f"scheduler T_max={scheduler_t_max} eta_min={scheduler_eta_min:.1e}"
     )
     scaler = GradScaler(device.type, enabled=_amp_enabled(device))
+    if is_resume and checkpoint.get("scaler_state_dict"):
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
     feature_cache = _build_reference_cache(device, model=model)
     # Fail before any batch when cluster descriptors and the query cache disagree.
     _verify_reference_feature_provenance(model, feature_cache)
@@ -3160,26 +3493,43 @@ def main() -> None:
     best_val_loss = float("inf")
     val_metrics_csv_path = os.path.join(OUTPUT_DIR, "val_metrics_hw2.csv")
     csv_epoch_offset = 0
-    if is_resume and os.path.isfile(val_metrics_csv_path):
-        # Keep prior CSV rows. Newly added appearance columns stay empty for
-        # older measurements (never back-fill fabricated zeros).
-        prior_df = pd.read_csv(val_metrics_csv_path)
-        for col in VAL_METRICS_CSV_COLUMNS:
-            if col not in prior_df.columns:
-                prior_df[col] = pd.NA
-        prior_df = prior_df.reindex(columns=list(VAL_METRICS_CSV_COLUMNS))
-        val_metrics_history = prior_df.where(prior_df.notna(), other=None).to_dict(
-            orient="records"
+    if is_resume:
+        # The checkpoint's own history, so rows after the resumed epoch are dropped.
+        train_losses = list(checkpoint.get("train_losses") or [])
+        val_losses = list(checkpoint.get("val_losses") or [])
+        train_metrics_history = list(checkpoint.get("train_metrics_history") or [])
+        val_metrics_history = list(checkpoint.get("val_metrics_history") or [])
+        if same_settings:  # val losses under other loss weights are not comparable
+            best_val_loss = min(
+                (v for v in val_losses if math.isfinite(v)), default=best_val_loss
+            )
+        if val_metrics_history:
+            # Nonzero only for runs resumed before epochs were counted on.
+            csv_epoch_offset = int(val_metrics_history[-1]["Epoch_no"]) - start_epoch
+        if os.path.isfile(val_metrics_csv_path):
+            backup = val_metrics_csv_path.replace(".csv", f"_before_{run_timestamp}.csv")
+            os.replace(val_metrics_csv_path, backup)
+            print(f"Kept the existing metrics file as {backup}", flush=True)
+        for loader in (train_loader, val_loader):
+            if isinstance(loader.batch_sampler, SameSizeBatchSampler):
+                loader.batch_sampler._epoch = start_epoch
+        if checkpoint.get("rng_state"):
+            _restore_rng_state(checkpoint["rng_state"], device)
+        else:
+            # Not recorded: at least do not repeat the clips drawn from epoch 1 on.
+            set_seed(SEED + start_epoch)
+            print("WARNING: the checkpoint has no random state; reseeded.", flush=True)
+        print(
+            f"Resuming after epoch {start_epoch} of {num_epochs} | "
+            f"lr={optimizer.param_groups[0]['lr']:.3e} | best val loss so far="
+            f"{best_val_loss:.6f} (best_checkpoint.pth is only written if this is beaten)",
+            flush=True,
         )
-        if "Epoch_no" in prior_df.columns and len(prior_df) > 0:
-            try:
-                csv_epoch_offset = int(
-                    pd.to_numeric(prior_df["Epoch_no"], errors="coerce").max()
-                )
-            except (TypeError, ValueError):
-                csv_epoch_offset = len(prior_df)
+    checkpoint = None  # free the loaded copy
+    # Only finetune runs have this set; a resumed one gets it from its checkpoint.
+    val_every_epoch = stage3_dependency is not None
 
-    for epoch in range(1, num_epochs + 1):
+    for epoch in range(start_epoch + 1, num_epochs + 1):
         print(f"\nEpoch {epoch}/{num_epochs}")
         if epoch == 1 and INTERPRETABILITY_LOSS_WARMUP_EPOCHS > 0:
             print(
@@ -3191,10 +3541,6 @@ def main() -> None:
                 "  Restoring dense/CC/SIM/NSS/KL + side-stage + priority "
                 "losses to LOSS_LAMBDA values."
             )
-
-        val_every_n_epochs = VAL_EVERY_N_EPOCHS
-        if epoch >= 48:
-            val_every_n_epochs = 1
 
         train_loss, train_metrics, appearance_stats = train_one_epoch(
             model,
@@ -3210,7 +3556,7 @@ def main() -> None:
             temporal_cache=temporal_cache,
             temporal_split=args.temporal_train_split,
         )
-        run_validation = epoch % val_every_n_epochs == 0
+        run_validation = _runs_validation(epoch, val_every_epoch)
         if run_validation:
             val_loss, val_metrics, _ = validate_one_epoch(
                 model,
@@ -3245,7 +3591,8 @@ def main() -> None:
         if run_validation:
             print(f"  Mean val loss:   {val_loss:.6f}")
         else:
-            print(f"  Validation:    skipped (runs every {val_every_n_epochs} epochs)")
+            next_val = next((e for e in range(epoch + 1, num_epochs + 1) if _runs_validation(e, val_every_epoch)), None)
+            print(f"  Validation:    skipped (next: {'none left' if next_val is None else f'epoch {next_val}'})")
         print(f"  Current LR:      {current_lr:.2e}")
         app_loss = appearance_stats.get("app_loss") if appearance_stats else None
         app_count = (
@@ -3301,6 +3648,9 @@ def main() -> None:
             },
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "rng_state": _rng_state(device),
+            "loss_lambda": copy.deepcopy(LOSS_LAMBDA),
             "train_losses": train_losses,
             "val_losses": val_losses,
             "train_metrics_history": train_metrics_history,
@@ -3336,7 +3686,10 @@ def main() -> None:
 
     print(f"\nTraining complete. Outputs saved to {OUTPUT_DIR}/")
     print(f"Run checkpoints: {run_ckpt_dir}")
-    print(f"Best checkpoint: {best_ckpt_path}")
+    if os.path.isfile(best_ckpt_path):
+        print(f"Best checkpoint: {best_ckpt_path}")
+    else:
+        print("Best checkpoint: unchanged, in the folder of the run that was resumed")
     print(f"Last checkpoint: {last_ckpt_path}")
 
 

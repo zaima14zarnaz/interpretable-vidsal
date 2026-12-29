@@ -1,11 +1,11 @@
 {
-  "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/saved_weights/interpretable/ucfsports.pth",
-  "dataset": "ucfsports",
-  "val_dir": "/data/quantization/zaima/videosal_datasets/ucfsports/testing",
-  "temporal_cluster_dir": "/data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/temporal_clusters",
-  "temporal_val_split": "test",
-  "num_samples": 69,
-  "num_windows": 69,
+  "checkpoint": "/home/z/zaimazarnaz/research1/ExplainableSaliency/src/training_outputs/ckpts/20261226_134528/epoch_015.pth",
+  "dataset": "dhf1k",
+  "val_dir": "/data/quantization/zaima/videosal_datasets/dhf1k/val",
+  "temporal_cluster_dir": "/data/quantization/zaima/videosal_datasets/dhf1k/concept_clusters/temporal_clusters",
+  "temporal_val_split": "val",
+  "num_samples": 57173,
+  "num_windows": 57173,
   "pad_start": false,
   "padded_windows": 0,
   "padded_windows_flow_computed": 0,
@@ -20,7 +20,8 @@
     "prototype_spatial_mask_strength": 1.0,
     "fine_unary_mask_strength": 1.0,
     "stage2_backbone_fusion_enabled": true,
-    "stage3_refine_max_factor": 2.0
+    "stage3_refine_max_factor": 2.0,
+    "context_mode": "neighborhood"
   },
   "stage_map_eval": "final",
   "coarse_map_eval": "none",
@@ -34,13 +35,13 @@
   "gate_ablation_check": null,
   "source_map_check": null,
   "stage_map_postprocess": null,
-  "mean_loss": 0.8086979378842645,
+  "mean_loss": 1.2572751625861245,
   "metrics": {
-    "CC": 0.7073316064433776,
-    "SIM": 0.5687161511269169,
-    "AUC": 0.9200897631437882,
-    "NSS": 4.209970528664797
+    "CC": 0.5174473736189993,
+    "SIM": 0.41277714134228655,
+    "AUC": 0.9061007727180377,
+    "NSS": 2.998156020844942
   },
-  "checkpoint_epoch": 61,
-  "evaluated_at": "2026-12-22T13:25:12"
+  "checkpoint_epoch": 15,
+  "evaluated_at": "2026-12-26T21:05:47"
 }

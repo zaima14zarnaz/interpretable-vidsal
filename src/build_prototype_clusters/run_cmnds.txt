@@ -5,25 +5,26 @@ python form_patch_clusters.py \
 
 # To form patch clusters at a particular level
 python form_patch_clusters.py \
-    --gpu 0 \
+    --gpu 1 \
     --clustering finch \
     --finch-level 0 \
-    --output-dir /data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
+    --output-dir /data/quantization/zaima/videosal_datasets/dada2000/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0 \
+    --stride 32
 
 # To view the patch clusters
 python view_patch_clusters.py \
-    --cluster-dir /data/quantization/zaima/videosal_datasets/ucfsports/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
+    --cluster-dir /data/quantization/zaima/videosal_datasets/dada2000/concept_clusters/patch_cluster_frozen_ref/patch_cluster_level0
 
 # To form temporal clusters at difference FINCH levels
-export DHF1K_ROOT=/data/quantization/zaima/videosal_datasets/ucfsports
+export DHF1K_ROOT=/data/quantization/zaima/videosal_datasets/DHF1K_ROOT
 
 
 python form_temporal_clusters.py \
   --dataset-root "$DHF1K_ROOT" \
-  --output-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters" \
-  --flow-estimator farneback --flow-gap 6 --window-len 32 --stride 32 \
+  --output-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters/dis_fast" \
+  --flow-estimator raft-small --flow-gap 6 --window-len 32 --stride 32 \
   --clustering finch --finch-level 0 \
-  --flow-weight 1.0 --magnitude-weight 1.0 --variation-weight 0 --global-weight 0
+  --flow-weight 1.0 --magnitude-weight 1.0 --variation-weight 0 --global-weight 0 --gpu 1
 
 
 # To view the temporal clusters
@@ -41,12 +42,13 @@ export DHF1K_ROOT=/data/quantization/zaima/videosal_datasets/dhf1k
 
 nohup python cache_optical_flow.py \
   --gpu 1 \
-  --bank-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters" \
+  --flow-estimator raft-small \
+  --bank-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters/farneback" \
   --dataset-root "$DHF1K_ROOT" \
   --cache-root "$DHF1K_ROOT/cached_temporal_feats" \
-  --splits train test \
+  --splits train val \
   --augmentations original hflip \
-  --expected-clusters 1056 \
+  --expected-clusters 1034 \
   --stride 1 \
   > out.log 2>&1 &
 
@@ -55,4 +57,12 @@ python reassign_temporal_cache.py \
   --bank-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters_dir_mag" \
   --cache-root "$DHF1K_ROOT/cached_temporal_feats" \
   --expected-clusters 1044 \
+  --workers 4
+
+# Same Farneback clusters, member patches taken from another flow method's cache.
+# Writes concept_clusters/temporal_clusters/dis_medium (dis_fast for the dis-fast cache)
+python reassign_temporal_cache.py \
+  --source-index "$DHF1K_ROOT/cached_temporal_feats/dis-fast/optical_flow_training_inputs_v1/49a8fd4e6cdf539900ae0a5421f0cd3a2daf4bb1652bfc24661f697ccad4b8d5/index.sqlite" \
+  --bank-dir "$DHF1K_ROOT/concept_clusters/temporal_clusters/dis_fast" \
+  --cache-root "$DHF1K_ROOT/cached_temporal_feats/dis-fast" \
   --workers 4

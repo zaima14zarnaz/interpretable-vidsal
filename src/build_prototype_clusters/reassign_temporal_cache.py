@@ -19,6 +19,22 @@ finishes. Rerun the same command to resume. The original cache and bank are
 opened read-only. Existing output files are checked and never overwritten.
 Conversion cannot fill missing windows or views; source coverage is preserved.
 CPU threads process bounded groups of windows; --workers controls concurrency.
+
+Second mode: --output-bank writes a cluster folder instead of a cache. It keeps
+the clusters of --bank-dir (same prototypes, IDs and scales) but takes every
+cluster's member patches from another flow method's cache, e.g. the Farneback
+clusters with the patches that dis-medium flow puts in them:
+  python reassign_temporal_cache.py \
+      --source-index /cached_temporal_feats/dis-medium/<schema>/<namespace>/index.sqlite \
+      --bank-dir /concept_clusters/temporal_clusters/farenback --output-bank
+Without a path the folder is named after the flow method and placed beside
+--bank-dir (.../temporal_clusters/dis_medium, dis_fast, ...). The cache must have
+been built with --bank-dir's clusters. The windows are the bank's own training
+windows. cluster_references.npz is copied unchanged, so models and caches made
+with --bank-dir still match. In the database, a cluster's medoid is its member
+nearest to the prototype. No dense flow is stored, so the viewer shows the
+patches and statistics but not their flow fields. An existing folder is never
+overwritten.
 """
 
 from __future__ import annotations
@@ -305,6 +321,195 @@ class Converter:
         return key, str(destination.relative_to(self.directory)), new_meta, hit, arrays["cluster_ids"], arrays["assignment_valid"], arrays["temporal_train_mask"]
 
 
+ROLE_NAMES = ("invalid", "static", "moving")
+# Descriptor arrays of a bank that are saved per window in the cache.
+MEMBER_ARRAYS = ("flow_hist", "flow_magnitude", "flow_mean", "flow_spread", "flow_variance",
+                 "global_motion_raw", "flow_valid_fraction", "flow_valid", "role",
+                 "magnitude", "compact", "global_motion")
+# Results of the original clustering run that do not describe the new members.
+STALE_MANIFEST_KEYS = ("cohesion_diagnostics", "source_patch_descriptor_sha256", "viewer_examples_only",
+                       "viewer_examples_per_cluster", "viewer_example_selection", "viewer_cache",
+                       "viewer_camera_seed", "source_cache_index")
+
+
+def check_same_clusters(source, bank):
+    """The cache's labels must be the numbers of this bank's clusters."""
+    expected = dict(bank_reference_sha256=bank.reference_sha, num_prototypes=bank.count,
+                    normalization=bank.norm, weights=bank.manifest["weights"], descriptor=bank.desc,
+                    flow_frame_gaps=bank.gaps, canvas_hw=list(bank.canvas), patch_size=list(bank.patch),
+                    grid_hw=list(bank.grid), bank_format=bank.manifest["format_version"])
+    changed = [name for name, value in expected.items() if source.get(name) != value]
+    if changed:
+        raise ValueError("The cache was not assigned to the clusters of --bank-dir (different: "
+                         + ", ".join(changed) + ").")
+
+
+def build_bank(options):
+    """Write --bank-dir's clusters with the member patches found in the source cache."""
+    helper, _ = load_helper(options.cache_script)
+    core, _ = helper.load_core()
+    index, _, source, _ = load_source(options.source_index, helper)
+    bank = helper.Bank(options.bank_dir, core, SimpleNamespace(
+        expected_clusters=options.expected_clusters, window_len=None,
+        raft_weights=None, flow_device=None, device="cpu"))
+    building = None
+    try:
+        check_same_clusters(source, bank)
+        if bank.db is None:
+            raise ValueError("--bank-dir has no cluster database.")
+        flow = source["flow_config"]
+        estimator = flow["estimator"]["estimator"]
+        target = (Path(options.output_bank).expanduser().resolve() if options.output_bank
+                  else bank.directory.parent / estimator.replace("-", "_"))
+        if target.exists():
+            raise FileExistsError(f"{target} already exists; it was not changed.")
+        if target == bank.directory or bank.directory in target.parents:
+            raise ValueError("The output folder must not be inside --bank-dir.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        building = target.with_name(f".{target.name}.building-{uuid.uuid4().hex[:8]}")
+        (building / "descriptors").mkdir(parents=True)
+        print(f"Clusters: {bank.directory} ({bank.count})\nMembers from: {index} ({estimator})\n"
+              f"Output: {target}", flush=True)
+
+        frames = bank.db.execute("SELECT id,dataset,video,window_start,target_index,global_model_json "
+                                 "FROM frames ORDER BY id").fetchall()
+        gh, gw = bank.grid
+        cells = gh * gw
+        # Cells of a frame in row-major order -> their rows in the descriptor arrays.
+        cell_rows = np.array([tuple(x) for x in bank.db.execute(
+            "SELECT frame_id,row*?+col,descriptor_index,node_id FROM patches ORDER BY frame_id,row,col", (gw,))], np.int64)
+        total = len(frames) * cells
+        if (len(cell_rows) != total or not np.array_equal(cell_rows[:, 1], np.tile(np.arange(cells), len(frames)))
+                or not np.array_equal(cell_rows[::cells, 0], [f["id"] for f in frames])
+                or not np.array_equal(np.sort(cell_rows[:, 2]), np.arange(total))):
+            raise ValueError("The bank's database does not hold one full patch grid per frame.")
+        rows_of = cell_rows[:, 2].reshape(len(frames), cells)
+        node_ids = np.empty(total, np.int64)
+        node_ids[cell_rows[:, 2]] = cell_rows[:, 3]
+
+        with closing(helper.readonly(index)) as con:
+            paths = {(r["video"], r["window_start"], r["target_index"]): (r["path"], r["cache_key"]) for r in con.execute(
+                "SELECT video,window_start,target_index,path,cache_key FROM windows WHERE split='train' AND augmentation='original'")}
+
+        def load(frame):
+            # The same target frame, whatever context length the cache uses.
+            start = frame["target_index"] - source["window_len"] + 1
+            found = paths.get((frame["video"], start, frame["target_index"]))
+            if frame["dataset"] != "train" or found is None:
+                raise KeyError(f"The cache has no training window for video {frame['video']}, target frame {frame['target_index']}.")
+            arrays = helper.load_npz(index.parent / found[0])
+            meta = json.loads(str(arrays["metadata"]))
+            keys = json.loads(frame["global_model_json"])["pair_keys"]
+            if (meta["cache_key"] != found[1] or meta["bank_identity"] != source["bank_identity"]
+                    or [p["raw_pair_key"] for p in meta["pairs"]] != keys):
+                raise ValueError(f"Cached window and bank frame differ: video {frame['video']}, target {frame['target_index']}.")
+            return arrays
+
+        data = {}
+        labels, distances = np.empty(total, np.int32), np.empty(total, np.float32)
+        models = []
+        with ThreadPoolExecutor(max_workers=options.workers) as executor:
+            for i, (frame, arrays) in enumerate(zip(frames, bounded_results(executor, load, frames, options.workers * 4))):
+                rows = rows_of[i]
+                if not arrays["assignment_valid"].all():
+                    raise ValueError("The cache holds patches without a cluster.")
+                for name in MEMBER_ARRAYS:
+                    if name not in data:
+                        data[name] = np.empty((total, *arrays[name].shape[1:]), arrays[name].dtype)
+                    data[name][rows] = arrays[name]
+                labels[rows], distances[rows] = arrays["cluster_ids"], arrays["cluster_distances"]
+                model = json.loads(frame["global_model_json"])
+                if len(bank.gaps) == 1:  # this flow method's camera motion, back in displacement pixels
+                    model["pairs"][0].update(vector=(arrays["global_motion_raw"][0] * bank.gaps[0]).tolist(),
+                                             valid_fraction=float(arrays["flow_valid_fraction"].mean()))
+                model["viewer_flow_prepared"] = False
+                models.append((json.dumps(model), frame["id"]))
+                if (i + 1) % 2000 == 0 or i + 1 == len(frames):
+                    print(f"Read {i + 1:,}/{len(frames):,} windows", flush=True)
+        roles = bank.references["role"]
+        if labels.min() < 0 or labels.max() >= bank.count or not np.array_equal(roles[labels], data["role"]):
+            raise ValueError("Cached cluster IDs do not fit the bank's clusters.")
+
+        # Descriptor arrays. The change_* placeholders are the same for every flow method.
+        for name, value in dict(data, prototype_ids=labels, distances=distances, node_ids=node_ids).items():
+            np.save(building / "descriptors" / f"{name}.npy", value, allow_pickle=False)
+        for path in (bank.directory / "descriptors").glob("change_*.npy"):
+            shutil.copyfile(path, building / "descriptors" / path.name)
+        shutil.copyfile(bank.reference_path, building / "cluster_references.npz")
+
+        # Per-cluster statistics; the medoid is the member nearest to the prototype.
+        video_ids = np.unique([f["video"] for f in frames], return_inverse=True)[1]
+        video_of = np.empty(total, np.int64)
+        video_of[rows_of.reshape(-1)] = np.repeat(video_ids, cells)
+        order = np.lexsort((node_ids, distances, labels))
+        starts = np.searchsorted(labels[order], np.arange(bank.count + 1))
+        clusters, prototype_rows, empty = [], [], []
+        for j in range(bank.count):
+            members = order[starts[j]:starts[j + 1]]
+            if len(members):
+                medoid = int(members[0])
+                mean_distance = float(distances[members].mean(dtype=np.float64))
+                mean_flow = float(data["flow_magnitude"][members].mean(dtype=np.float64))
+            else:
+                medoid, mean_distance, mean_flow = int(bank.references["descriptor_indices"][j]), None, None
+                empty.append(j)
+            videos = len(np.unique(video_of[members]))
+            prototype_rows.append((j, medoid, int(node_ids[medoid]), len(members), videos, mean_distance, mean_flow, 0.0))
+            clusters.append(dict(prototype_id=j, medoid_node_id=int(node_ids[medoid]), role=ROLE_NAMES[int(roles[j])],
+                                 patch_count=len(members), video_count=videos, mean_distance=mean_distance,
+                                 mean_flow_magnitude=mean_flow, mean_change_magnitude=0.0))
+
+        old = bank.manifest
+        manifest = {k: v for k, v in old.items() if k not in STALE_MANIFEST_KEYS}
+        manifest.update(
+            created_at=helper.now(), completed_at=helper.now(), status="complete",
+            source_mode="clusters_of_another_bank_with_members_from_a_window_cache",
+            flow_provenance=flow, flow_cache_namespace=helper.digest(flow), flow_cache_directory=None,
+            references="cluster_references.npz", references_sha256=bank.reference_sha,
+            database="temporal_clusters.sqlite", clusters=clusters,
+            coverage={f"{name}_patches": int(np.count_nonzero(data["role"] == i)) for i, name in enumerate(ROLE_NAMES)},
+            feature_cache_stats=dict(hits=0, misses=0, writes=0, forwards=0),
+            flow_cache_stats=dict(hits=0, misses=0, writes=0, estimator_calls=0),
+            algorithm=str(old.get("algorithm")) + " | members reassigned from " + estimator,
+            clusters_from=dict(
+                directory=str(bank.directory), bank_identity=bank.identity, flow_provenance=bank.flow_config,
+                note="Prototypes, normalization and the fit_*/clustering_details entries come from this bank; "
+                     "members, their statistics and the database medoids come from members_from."),
+            members_from=dict(index=str(index), namespace=source["namespace"], estimator=estimator),
+            clusters_without_members=empty,
+        )
+        database = building / "temporal_clusters.sqlite"
+        shutil.copyfile(bank.db_path, database)
+        with closing(sqlite3.connect(database)) as con:
+            con.executescript("DROP INDEX IF EXISTS patches_cluster_distance; DROP INDEX IF EXISTS patches_cluster_node;"
+                              "DROP TABLE IF EXISTS viewer_examples; DELETE FROM prototypes; DELETE FROM metadata;")
+            con.executemany("UPDATE frames SET global_model_json=? WHERE id=?", models)
+            con.executemany(
+                "UPDATE patches SET flow_magnitude=?,flow_valid_fraction=?,flow_valid=?,prototype_id=?,distance=? WHERE descriptor_index=?",
+                zip(data["flow_magnitude"].tolist(), data["flow_valid_fraction"].tolist(),
+                    data["flow_valid"].astype(int).tolist(), labels.tolist(), distances.tolist(), range(total)))
+            con.executemany("INSERT INTO prototypes VALUES (?,?,?,?,?,?,?,?)", prototype_rows)
+            con.execute("INSERT INTO metadata VALUES (?,?)", ("manifest", json.dumps(manifest, allow_nan=False)))
+            con.executescript("CREATE INDEX patches_cluster_distance ON patches(prototype_id,distance,node_id);"
+                              "CREATE INDEX patches_cluster_node ON patches(prototype_id,node_id); ANALYZE;")
+            con.commit()
+            if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise RuntimeError("The new cluster database failed its integrity check.")
+        helper.atomic_json(building / "manifest.json", manifest)
+        building.rename(target)
+        building = None
+        before = np.load(bank.directory / "descriptors/prototype_ids.npy", mmap_mode="r")
+        moved = before != labels
+        print(f"Complete: {target}\n{total:,} patches; {moved.mean():.1%} are in another cluster than in {bank.directory.name}; "
+              f"{len(empty)} clusters have no members.\n"
+              f"Train with --temporal-cluster-dir {target} --temporal-cache-dir {index.parent}", flush=True)
+        return target, manifest
+    finally:
+        bank.close()
+        if building is not None:
+            shutil.rmtree(building, ignore_errors=True)  # only this run's unfinished folder
+
+
 def bounded_results(executor, function, iterable, maximum):
     iterator, pending = iter(iterable), deque()
     for _ in range(maximum):
@@ -457,19 +662,25 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source-index", type=Path, required=True)
     parser.add_argument("--bank-dir", type=Path, required=True)
-    parser.add_argument("--cache-root", type=Path, required=True)
+    parser.add_argument("--cache-root", type=Path, help="Output cache root (required unless --output-bank is used).")
+    parser.add_argument("--output-bank", nargs="?", const="", default=None, metavar="DIR",
+                        help="Write --bank-dir's clusters with this cache's member patches as a new cluster folder "
+                             "instead of converting the cache. Default DIR: beside --bank-dir, named after the flow method.")
     parser.add_argument("--cache-script", type=Path, default=Path(__file__).with_name("cache_optical_flow.py"))
     parser.add_argument("--expected-clusters", type=int)
     parser.add_argument("--workers", type=int, default=4)
     options = parser.parse_args(argv)
     if options.workers < 1:
         parser.error("--workers must be positive.")
+    if (options.output_bank is None) == (options.cache_root is None):
+        parser.error("Pass either --cache-root (convert a cache) or --output-bank (write a cluster folder).")
     return options
 
 
 def main():
     try:
-        build(parse_args())
+        options = parse_args()
+        build(options) if options.output_bank is None else build_bank(options)
     except KeyboardInterrupt:
         print("Interrupted. Rerun the same command to resume.", file=sys.stderr)
         return 130

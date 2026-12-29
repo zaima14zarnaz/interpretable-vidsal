@@ -6,6 +6,21 @@ Example:
       --dataset-root /path/to/dhf1k --cache-root /path/to/cache \
       --splits train val --augmentations original hflip --stride 1
 
+Choose the flow extractor with --flow-estimator (default: the bank's own):
+  --flow-estimator farneback    CPU, or CUDA Farneback with --gpu N
+  --flow-estimator dis-fast     OpenCV DIS, fast preset; CPU only, --gpu is ignored
+  --flow-estimator dis-medium   OpenCV DIS, medium preset; slower, more accurate
+  --flow-estimator raft-small   torchvision RAFT-small; use --gpu N, very slow on CPU
+Results are saved to <output-dir>/<flow-estimator-name>/, where the name is the
+estimator that ran: farneback, farneback-cuda, dis-fast,
+dis-medium or raft-small.
+--cache-root is another name for --output-dir. Point the trainer's
+--temporal-cache-dir at <output-dir>/<flow-estimator-name>.
+
+An estimator that differs from the bank's keeps the bank frozen: same clusters,
+IDs, normalization and flow gaps. Only the flow changes, and every patch is
+assigned again to its nearest existing cluster. The flow gap is always the bank's.
+
 Set dataset_name below. For ucfsports, --splits train test read training/ and
 testing/ under the dataset root; the stored split labels stay train/test.
 For dada2000, --splits train test read train/ and test/. Its training windows are
@@ -13,7 +28,7 @@ cached on a sparser start grid than every frame; give each split its own stride
 so it matches the trainer, e.g. --split-stride train=16 --split-stride test=32
 (train.py --train-start-stride 16; validation windows use stride 32).
 
---gpu N selects CUDA Farneback for a Farneback bank, or CUDA for a RAFT bank.
+--gpu N selects CUDA Farneback for farneback, or CUDA for RAFT.
 CUDA Farneback requires CUDA-enabled OpenCV; there is no CPU fallback.
 Without --gpu, --farneback-backend cuda --cuda-device N is also supported.
 
@@ -63,7 +78,7 @@ import uuid
 import cv2
 import numpy as np
 
-dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
+dataset_name = "dhf1k"  # "dhf1k" | "ucfsports" | "dada2000"
 
 DEFAULT_DATASET_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
 # Split LABEL -> on-disk split folder, per dataset:
@@ -108,7 +123,10 @@ def split_folder(split):
 
 
 def check_video_layout(split_dir):
-    """Fail early if any video folder lacks the expected subfolders."""
+    """Report video folders lacking an expected subfolder; they are skipped.
+
+    DatasetLoader leaves out the same videos. Stops only if no video is complete.
+    """
     videos = sorted(p for p in Path(split_dir).iterdir() if p.is_dir())
     if not videos:
         raise FileNotFoundError(f"No video folders found in {split_dir}")
@@ -119,10 +137,13 @@ def check_video_layout(split_dir):
     ]
     if bad:
         shown = "; ".join(bad[:5]) + (f"; ... {len(bad) - 5} more" if len(bad) > 5 else "")
-        raise FileNotFoundError(
+        message = (
             f"{len(bad)}/{len(videos)} videos in {split_dir} do not match the "
             f"<video>/{{{','.join(REQUIRED_SUBDIRS)}}} layout: {shown}"
         )
+        if len(bad) == len(videos):
+            raise FileNotFoundError(message)
+        print(f"NOTE: {message}. Skipped.", file=sys.stderr, flush=True)
 
 
 SCHEMA = "optical_flow_training_inputs_v1"
@@ -247,12 +268,15 @@ class FlowEstimator:
                 flags=0,
             )
         elif self.kind.startswith("dis-"):
-            preset = (
-                cv2.DISOPTICAL_FLOW_PRESET_FAST
-                if self.kind == "dis-fast"
-                else cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST
-            )
+            preset = {
+                "dis-ultrafast": cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST,
+                "dis-fast": cv2.DISOPTICAL_FLOW_PRESET_FAST,
+                "dis-medium": cv2.DISOPTICAL_FLOW_PRESET_MEDIUM,
+            }[self.kind]
+            # A DIS object keeps internal buffers and is not thread-safe. estimate()
+            # runs both directions at once, so each direction has its own object.
             self.dis = cv2.DISOpticalFlow_create(preset)
+            self.dis_backward = cv2.DISOpticalFlow_create(preset)
             self.config["preset"] = int(preset)
         else:
             import torch
@@ -299,7 +323,7 @@ class FlowEstimator:
                 # No initial flow: each pair and direction is estimated independently.
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_f = pool.submit(self.dis.calc, a, b, None)
-                    fut_b = pool.submit(self.dis.calc, b, a, None)
+                    fut_b = pool.submit(self.dis_backward.calc, b, a, None)
                     f, bwd = fut_f.result(), fut_b.result()
             else:
                 params = self.config["parameters"]
@@ -639,11 +663,78 @@ class CudaFarnebackEstimator:
             raise RuntimeError(f"CUDA Farneback failed on device {self.device}; no CPU fallback: {exc}") from exc
 
 
+def raft_small_weights():
+    """Path of torchvision's default RAFT-small weights (3.8 MB), downloaded once."""
+    import torch
+    from torchvision.models.optical_flow import Raft_Small_Weights
+
+    url = Raft_Small_Weights.DEFAULT.url
+    path = Path(torch.hub.get_dir()) / "checkpoints" / url.rsplit("/", 1)[-1]
+    if not path.is_file():
+        print(f"Downloading RAFT-small weights to {path}", flush=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            torch.hub.download_url_to_file(
+                url, str(path), hash_prefix=path.stem.rsplit("-", 1)[-1]
+            )
+        except OSError as exc:
+            raise OSError(
+                f"Cannot download {url} ({exc}). Download it elsewhere and pass it "
+                "with --raft-weights."
+            ) from exc
+    return path
+
+
+def override_flow_estimator(bank, kind, options):
+    """Use another estimator with the frozen bank, under its own provenance."""
+    args = SimpleNamespace(**vars(bank.args))
+    args.flow_estimator = kind
+    args.raft_updates = 12
+    if kind == "raft-small":
+        args.raft_weights = options.raft_weights or raft_small_weights()
+        if options.gpu is not None:
+            args.device = args.flow_device = f"cuda:{options.gpu}"
+    estimator = FlowEstimator(args)
+    if kind == "farneback" and (
+        options.gpu is not None or options.farneback_backend == "cuda"
+    ):
+        estimator = CudaFarnebackEstimator(estimator.config, options.cuda_device)
+        bank.cuda_estimator = estimator
+    bank.override_estimator = estimator
+    bank.estimator_config = estimator.config
+    bank.flow_config = dict(bank.flow_config, estimator=estimator.config)
+    bank.raw_namespace = digest(bank.flow_config)
+    bank.flow_backend_changed = True
+    print(
+        f"Flow estimator {estimator.config['estimator']} replaces the bank's "
+        f"{bank.bank_flow_config['estimator']['estimator']}; the bank stays frozen and "
+        "every patch is assigned again to its nearest cluster",
+        flush=True,
+    )
+
+
 def configure_flow_backend(bank, options):
     """Keep frozen bank identity, but fingerprint an explicitly changed estimator."""
     bank.bank_flow_config = bank.flow_config
     bank.cuda_estimator = None
+    bank.override_estimator = None
     bank.flow_backend_changed = False
+    bank_kind = bank.estimator_config["estimator"]
+    # evaluation.py builds its own options without flow_estimator.
+    chosen = getattr(options, "flow_estimator", None) or bank_kind
+    if chosen.startswith("dis-") and options.gpu is not None:
+        print(f"NOTE: {chosen} runs on the CPU; --gpu {options.gpu} is ignored.", flush=True)
+        options.gpu = None
+    if chosen == "raft-small" and options.gpu is None and (
+        options.flow_device or options.device
+    ) == "cpu":
+        print("NOTE: raft-small is running on the CPU, which is very slow. Add --gpu N.", flush=True)
+    # farneback and farneback-cuda are one estimator here; the rules below pick CPU or CUDA.
+    if chosen.removesuffix("-cuda") != bank_kind.removesuffix("-cuda"):
+        override_flow_estimator(bank, chosen, options)
+        return
+    if chosen == "raft-small" and bank.args.raft_weights is None:
+        bank.args.raft_weights = raft_small_weights()
     requested = options.farneback_backend
     recorded_kind = bank.estimator_config["estimator"]
     if options.gpu is not None:
@@ -854,7 +945,9 @@ class RawFlowCache:
     ):
         self.bank = bank
         self.core = core
-        self.estimator = getattr(bank, "cuda_estimator", None)
+        self.estimator = getattr(bank, "cuda_estimator", None) or getattr(
+            bank, "override_estimator", None
+        )
         self.directory = (
             Path(root) / "raw_pairs" / core.FLOW_CACHE_SCHEMA / bank.raw_namespace
         )
@@ -1321,8 +1414,8 @@ def source_windows(options, bank, core):
                 key=lambda p: core.natural_key(p.name),
             ):
                 folder = video / FRAMES_SUBDIR
-                if not folder.is_dir():
-                    continue
+                if not all((video / s).is_dir() for s in REQUIRED_SUBDIRS):
+                    continue  # reported by check_video_layout
                 paths = sorted(
                     (
                         p
@@ -1562,7 +1655,9 @@ def build(options):
     try:
         configure_flow_backend(bank, options)
         windows, files, roots, strides = source_windows(options, bank, core)
-        cache_root = validate_location(options.cache_root, bank, roots)
+        output_dir = validate_location(options.cache_root, bank, roots)
+        # Each estimator has its own folder: <output-dir>/<flow-estimator-name>/.
+        cache_root = output_dir / bank.estimator_config["estimator"]
         recipe = dict(
             schema=SCHEMA,
             bank_identity=bank.identity,
@@ -1588,14 +1683,19 @@ def build(options):
         if bank.flow_backend_changed:
             recipe.update(
                 bank_flow_config=bank.bank_flow_config,
-                flow_backend_override="cuda_farneback_reassign_to_frozen_bank",
+                flow_backend_override=(
+                    "cuda_farneback_reassign_to_frozen_bank"
+                    if bank.override_estimator is None
+                    else f"{bank.estimator_config['estimator']}_reassign_to_frozen_bank"
+                ),
             )
         if options.resume_index is not None:
             index_path = options.resume_index.expanduser().resolve()
             if not index_path.is_file() or index_path.name != "index.sqlite":
                 raise FileNotFoundError("--resume-index must name an existing index.sqlite.")
-            if index_path.parent.parent != cache_root / SCHEMA:
-                raise ValueError("--resume-index must be inside this --cache-root's training-cache directory.")
+            # Caches built before the per-estimator folders sit directly in output_dir.
+            if index_path.parent.parent not in (cache_root / SCHEMA, output_dir / SCHEMA):
+                raise ValueError("--resume-index must be inside this --output-dir's training-cache directory.")
             with closing(readonly(index_path)) as previous_index:
                 row = previous_index.execute(
                     "SELECT value FROM metadata WHERE key='contract'"
@@ -1649,11 +1749,14 @@ def build(options):
                 temp.unlink(missing_ok=True)
             if file_sha(frozen) != bank.reference_sha:
                 raise ValueError("Frozen bank snapshot fingerprint mismatch.")
+        # Still read dense flow saved before the per-estimator folders existed.
+        legacy = output_dir / "raw_pairs" / core.FLOW_CACHE_SCHEMA / bank.raw_namespace
+        legacy_raw = [legacy] if (legacy / "manifest.json").is_file() else []
         raw = RawFlowCache(
             bank,
             core,
             cache_root,
-            options.reuse_flow_cache_dir,
+            [*legacy_raw, *options.reuse_flow_cache_dir],
             options.read_only_flow_cache,
             options.copy_reused_flow,
         )
@@ -1950,7 +2053,15 @@ def parser():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--bank-dir", type=Path, required=True)
-    p.add_argument("--cache-root", type=Path, required=True)
+    p.add_argument(
+        "--output-dir", "--cache-root", dest="cache_root", type=Path, required=True,
+        help="Results are saved to <output-dir>/<flow-estimator-name>/.",
+    )
+    p.add_argument(
+        "--flow-estimator", choices=("farneback", "dis-fast", "dis-medium", "raft-small"),
+        help="Flow extractor; default: the bank's own. Another one keeps the bank frozen "
+             "and assigns every patch again. farneback uses CUDA with --gpu.",
+    )
     p.add_argument(
         "--resume-index", type=Path,
         help="Continue an existing index.sqlite with matching bank/flow settings; completed compact windows need no dense files.",
@@ -2025,7 +2136,7 @@ def parser():
     p.add_argument(
         "--raft-weights",
         type=Path,
-        help="Local weights required only if a RAFT raw-flow miss must be computed.",
+        help="Local RAFT state_dict. raft-small downloads torchvision's default weights if omitted.",
     )
     p.add_argument(
         "--device",
@@ -2035,7 +2146,7 @@ def parser():
     p.add_argument("--flow-device", default=None)
     p.add_argument(
         "--gpu", type=int,
-        help="CUDA device index. Enables CUDA Farneback for a Farneback bank, or CUDA for a RAFT bank.",
+        help="CUDA device index. Selects CUDA Farneback for farneback, or CUDA for RAFT; ignored for DIS.",
     )
     p.add_argument(
         "--farneback-backend", choices=("bank", "cuda"), default="bank",

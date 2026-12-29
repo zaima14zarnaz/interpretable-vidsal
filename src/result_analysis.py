@@ -39,7 +39,7 @@ def load_val_metrics(csv_path: Path) -> List[ValMetricsRow]:
     """
     Load per-epoch validation metrics from val_metrics.csv.
 
-    Rows are written one per epoch starting at epoch 1 (see train.py).
+    Epochs without a validation pass are left out.
     """
     if not csv_path.is_file():
         raise FileNotFoundError(f"Validation metrics CSV not found: {csv_path}")
@@ -54,10 +54,14 @@ def load_val_metrics(csv_path: Path) -> List[ValMetricsRow]:
                 f"got {reader.fieldnames!r}"
             )
 
-        for epoch_no, row in enumerate(reader, start=1):
+        for row_no, row in enumerate(reader, start=1):
+            # train.py writes "-" for epochs where validation was skipped.
+            if row["CC"].strip() == "-":
+                continue
             rows.append(
                 ValMetricsRow(
-                    epoch=epoch_no,
+                    epoch=int(row.get("Epoch_no") or row_no),
+
                     cc=float(row["CC"]),
                     sim=float(row["SIM"]),
                     nss=float(row["NSS"]),

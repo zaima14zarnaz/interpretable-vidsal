@@ -92,7 +92,7 @@ except ImportError:
 
 FORMAT_VERSION = "fixed_stage4_temporal_clusters_v2_flow_only"
 FLOW_CACHE_SCHEMA = "bidirectional_selected_rgb_flow_npz_v2"
-dataset_name = "dada2000"  # "dhf1k" | "ucfsports" | "dada2000"
+dataset_name = "dhf1k"  # "dhf1k" | "ucfsports" | "dada2000"
 
 DEFAULT_ROOT = Path(f"/data/quantization/zaima/videosal_datasets/{dataset_name}")
 # On-disk training split folder per dataset:
@@ -348,7 +348,10 @@ class FlowEstimator:
                 if self.kind == "dis-fast"
                 else cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST
             )
+            # A DIS object keeps internal buffers and is not thread-safe. estimate()
+            # runs both directions at once, so each direction needs its own.
             self.dis = cv2.DISOpticalFlow_create(preset)
+            self.dis_backward = cv2.DISOpticalFlow_create(preset)
             self.config["preset"] = int(preset)
         else:
             import torch
@@ -395,7 +398,7 @@ class FlowEstimator:
                 # No initial flow: each pair and direction is estimated independently.
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_f = pool.submit(self.dis.calc, a, b, None)
-                    fut_b = pool.submit(self.dis.calc, b, a, None)
+                    fut_b = pool.submit(self.dis_backward.calc, b, a, None)
                     f, bwd = fut_f.result(), fut_b.result()
             else:
                 params = self.config["parameters"]
